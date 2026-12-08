@@ -275,13 +275,30 @@ fi
 publish_dir="$(mktemp -d)"
 publish_log="${publish_dir}/publish.log"
 PUBLISH_STUB_LOG="${publish_log}"
+PUBLISH_STUB_ALREADY_PUBLISHED=""
 PUBLISH_STUB_FAIL_ON=""
 
 publish_stub() {
-    local tarball="${5:-}"
-    printf '%s\n' "$(basename -- "${tarball}")" >>"${PUBLISH_STUB_LOG}"
-    [[ -n "${PUBLISH_STUB_FAIL_ON}" && "$(basename -- "${tarball}")" == "${PUBLISH_STUB_FAIL_ON}" ]] && return 1
-    return 0
+    local command="${1:-}" tarball="" package_spec=""
+    case "${command}" in
+        view)
+            package_spec="${2:-}"
+            if [[ "${package_spec}" == "${PUBLISH_STUB_ALREADY_PUBLISHED}@1.2.3" ]]; then
+                printf '1.2.3\n'
+                return 0
+            fi
+            return 1
+            ;;
+        publish)
+            tarball="${5:-}"
+            printf '%s\n' "$(basename -- "${tarball}")" >>"${PUBLISH_STUB_LOG}"
+            [[ -n "${PUBLISH_STUB_FAIL_ON}" && "$(basename -- "${tarball}")" == "${PUBLISH_STUB_FAIL_ON}" ]] && return 1
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 make_publish_tarballs() {
@@ -311,6 +328,7 @@ make_publish_tarballs() {
 }
 
 make_publish_tarballs
+first_publish_package="@shukelabs/$(release_npm_package_directories | sed -n '1p')"
 
 checksum_path="${publish_dir}/SHA256SUMS"
 if release_npm_write_checksums "${publish_dir}" "${checksum_path}" 1.2.3 && \
@@ -336,15 +354,44 @@ assert_fails "linux-x64 publish failure stops immediately" \
 assert_eq "$(wc -l <"${publish_log}" | tr -d ' ')" "1" \
     "linux-x64 is the first publish call"
 
+PUBLISH_STUB_ALREADY_PUBLISHED="${first_publish_package}"
+PUBLISH_STUB_FAIL_ON=""
+: >"${publish_log}"
+if publish_output="$(release_npm_publish 1.2.3 "${publish_dir}" publish_stub 2>&1)"; then
+    printf 'ok   - already-published npm package is skipped and remaining packages publish\n'
+else
+    printf 'FAIL - already-published npm package is skipped and remaining packages publish\n'
+    failures=$((failures + 1))
+fi
+assert_eq "$(wc -l <"${publish_log}" | tr -d ' ')" "4" \
+    "already-published package is excluded from publish calls"
+assert_eq "$(sed -n '1p' "${publish_log}")" \
+    "$(release_npm_tarball_name 1.2.3 linux-arm64)" \
+    "publish resumes with the second package"
+if grep -Fq "skip ${first_publish_package}@1.2.3: already published" <<<"${publish_output}"; then
+    printf 'ok   - already-published package emits a skip log\n'
+else
+    printf 'FAIL - already-published package emits a skip log\n'
+    failures=$((failures + 1))
+fi
+
 PUBLISH_STUB_FAIL_ON="$(release_npm_tarball_name 1.2.3 darwin-arm64)"
 : >"${publish_log}"
-assert_fails "later npm publish failure reports partial order" \
-    release_npm_publish 1.2.3 "${publish_dir}" publish_stub
+if publish_output="$(release_npm_publish 1.2.3 "${publish_dir}" publish_stub 2>&1)"; then
+    printf 'FAIL - later npm publish failure reports partial order\n'
+    failures=$((failures + 1))
+elif grep -Fq 'failed after 2 of 5 packages' <<<"${publish_output}"; then
+    printf 'ok   - later npm publish failure reports partial order\n'
+else
+    printf 'FAIL - later npm publish failure reports completed-package count\n'
+    failures=$((failures + 1))
+fi
 assert_eq "$(sed -n '1p' "${publish_log}")" \
-    "$(release_npm_tarball_name 1.2.3 linux-x64)" "publish order starts with linux-x64"
-assert_eq "$(sed -n '3p' "${publish_log}")" \
-    "$(release_npm_tarball_name 1.2.3 darwin-arm64)" "later failure is the third publish call"
+    "$(release_npm_tarball_name 1.2.3 linux-arm64)" "publish resumes after skipped package"
+assert_eq "$(sed -n '2p' "${publish_log}")" \
+    "$(release_npm_tarball_name 1.2.3 darwin-arm64)" "non-already-published failure is attempted"
 
+PUBLISH_STUB_ALREADY_PUBLISHED=""
 PUBLISH_STUB_FAIL_ON=""
 : >"${publish_log}"
 if release_npm_publish 1.2.3 "${publish_dir}" publish_stub; then
@@ -357,7 +404,17 @@ fi
 # The release workflow passes a relative dir; npm must still see a file path.
 publish_path_log="${publish_dir}/publish-paths.log"
 path_stub() {
-    printf '%s\n' "${5:-}" >>"${publish_path_log}"
+    case "${1:-}" in
+        view)
+            return 1
+            ;;
+        publish)
+            printf '%s\n' "${5:-}" >>"${publish_path_log}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 mkdir -p "${publish_dir}/rel/npm-tarballs"
 mv "${publish_dir}"/*.tgz "${publish_dir}/rel/npm-tarballs/"

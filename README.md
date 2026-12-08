@@ -1783,6 +1783,9 @@ recognized as history inputs (so numbering continues unbroken), while all new
 tags are bare `vX.Y.Z`. Manual version steps are not part of the workflow —
 `git push` to `main` produces the tag and changelog automatically.
 
+If a publish job is rerun after a partial release, it skips package versions
+that are already published on npm so the remaining packages can finish.
+
 ## Quota snapshots
 
 The gateway watches the `anthropic-ratelimit-unified-*` and

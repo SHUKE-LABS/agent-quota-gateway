@@ -790,7 +790,7 @@ release_npm_verify_tarballs() {
 
 release_npm_publish() {
     local version="${1:-}" tarball_dir="${2:-}" publisher="${3:-npm}"
-    local package_key tarball
+    local package_key package_name tarball existing_version total completed=0
     local -a published=()
 
     release_validate_version "${version}" || return 1
@@ -807,18 +807,27 @@ release_npm_publish() {
         /* | ./* | ../*) ;;
         *) tarball_dir="./${tarball_dir}" ;;
     esac
+    total="$(release_npm_package_directories | wc -l | tr -d ' ')"
 
     while IFS= read -r package_key; do
+        package_name="@shukelabs/${package_key}"
+        if existing_version="$("${publisher}" view "${package_name}@${version}" version 2>/dev/null)" &&
+            [[ "${existing_version}" == "${version}" ]]; then
+            printf 'skip %s@%s: already published\n' "${package_name}" "${version}"
+            completed=$((completed + 1))
+            continue
+        fi
         if [[ "${package_key}" == agent-quota-gateway ]]; then
             tarball="$(release_npm_tarball_name "${version}" root)"
         else
             tarball="$(release_npm_tarball_name "${version}" "${package_key#agent-quota-gateway-}")"
         fi
         if "${publisher}" publish --access public --ignore-scripts "${tarball_dir}/${tarball}"; then
+            completed=$((completed + 1))
             published+=("${tarball}")
         else
             printf '::error::npm publish failed after %d of %d packages\n' \
-                "${#published[@]}" "$(release_npm_package_directories | wc -l | tr -d ' ')" >&2
+                "${completed}" "${total}" >&2
             printf 'published before failure: %s\n' "${published[*]:-none}" >&2
             return 1
         fi
