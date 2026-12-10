@@ -139,3 +139,47 @@ func TestQuotaObserver_codexMinutesAloneNotAdmitted(t *testing.T) {
 		t.Errorf("minutes-only snapshot admitted: %+v", snap)
 	}
 }
+
+func TestQuotaObserver_codexWeeklyParkBoundIsStampedBeforePersist(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		resetAfter bool
+	}{
+		{name: "absolute reset", resetAfter: false},
+		{name: "relative reset", resetAfter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, pools, seat1 := codexTestPools(t)
+			now := time.Now().UTC()
+			reset7d := now.Add(80 * time.Hour)
+			headers := map[string]string{
+				"x-codex-primary-used-percent":     "100",
+				"x-codex-primary-reset-at":         strconv.FormatInt(now.Add(2*time.Hour).Unix(), 10),
+				"x-codex-secondary-used-percent":   "100",
+				"x-codex-secondary-window-minutes": "10080",
+			}
+			if tc.resetAfter {
+				headers["x-codex-secondary-reset-after-seconds"] = strconv.FormatInt(int64((80*time.Hour)/time.Second), 10)
+			} else {
+				headers["x-codex-secondary-reset-at"] = strconv.FormatInt(reset7d.Unix(), 10)
+			}
+
+			resp := observerResp(seat1, http.StatusTooManyRequests, headers)
+			quotaObserver(store, pools)(resp)
+			if err := pools.ModifyResponse(resp); err != nil {
+				t.Fatalf("ModifyResponse: %v", err)
+			}
+
+			entry, ok := pools.PersistState()["codex"].CredentialPark["seat1"]
+			if !ok {
+				t.Fatalf("persisted Codex credential park missing: %+v", pools.PersistState()["codex"])
+			}
+			if !entry.LongWindowBound {
+				t.Fatalf("persisted Codex park=%+v, want long_window_bound=true", entry)
+			}
+			if !entry.Reset.After(now.Add(79 * time.Hour)) {
+				t.Fatalf("persisted Codex reset=%v, want the weekly reset after %v", entry.Reset, now.Add(79*time.Hour))
+			}
+		})
+	}
+}

@@ -74,16 +74,18 @@ func isCodexBackend(b backend.Backend) bool {
 // The caller passes its clock so tests pin now; all reads are of resp's
 // headers — the shared quota store is deliberately NOT consulted, so a
 // headerless policy 429 can never be parked off a prior capped snapshot
-// (AC3; the z.ai branch applies the same ordering rationale).
-func codexExhaustion429(resp *http.Response, now time.Time) (reset time.Time, windowFact bool, genuine bool) {
+// (AC3; the z.ai branch applies the same ordering rationale). longWindowBound
+// reports whether the capped weekly window supplied the selected bound.
+func codexExhaustion429(resp *http.Response, now time.Time) (reset time.Time, windowFact, longWindowBound, genuine bool) {
 	snap := quota.ExtractCodex(resp.Header, now)
 
 	windows := [...]struct {
 		util  *float64
 		reset *time.Time
+		long  bool
 	}{
-		{snap.Unified5hUtilization, snap.Unified5hReset},
-		{snap.Unified7dUtilization, snap.Unified7dReset},
+		{snap.Unified5hUtilization, snap.Unified5hReset, false},
+		{snap.Unified7dUtilization, snap.Unified7dReset, true},
 	}
 	var bound time.Time
 	have := false
@@ -103,15 +105,18 @@ func codexExhaustion429(resp *http.Response, now time.Time) (reset time.Time, wi
 		}
 		if !have || candidate.After(bound) {
 			bound = candidate
+			longWindowBound = w.long
+		} else if w.long && candidate.Equal(bound) {
+			longWindowBound = true
 		}
 		have = true
 	}
 	if !have {
 		// No capped window: not genuine depletion. A reached-type marker on
 		// top is the caller's throttle signal, never a park bound (#314).
-		return time.Time{}, false, false
+		return time.Time{}, false, false, false
 	}
-	return bound, !anyFallback, true
+	return bound, !anyFallback, longWindowBound, true
 }
 
 // codexThrottleRetryAfter returns the Retry-After (seconds) the reached-type
