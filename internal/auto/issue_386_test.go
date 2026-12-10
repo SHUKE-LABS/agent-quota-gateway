@@ -88,7 +88,7 @@ func TestCodexParkStampsAndPropagatesLongWindowBound(t *testing.T) {
 			siblingEntry, propagated := sibling.credentialPark["ccz"]
 			_, locallyExhausted := sibling.exhausted["ccz"]
 			sibling.mu.Unlock()
-			if !propagated || !siblingEntry.LongWindowBound || !siblingEntry.Reset.Equal(weeklyReset) {
+			if !propagated || !siblingEntry.longWindowBound || !siblingEntry.reset.Equal(weeklyReset) {
 				t.Fatalf("sibling propagated park=%+v,%v, want weekly long-bound park", siblingEntry, propagated)
 			}
 			if locallyExhausted {
