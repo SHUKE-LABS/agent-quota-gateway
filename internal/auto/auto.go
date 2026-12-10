@@ -3242,8 +3242,12 @@ func (c *Controller) modifyResponse(resp *http.Response, b backend.Backend, verd
 	if resp.StatusCode == http.StatusTooManyRequests && isCodexBackend(b) {
 		// Preserve Codex's response-meter parsing and reset calculation for
 		// a capped window reported on this very 429.
-		if reset, precise, full := codexExhaustion429(resp, c.now()); full {
-			return c.parkAndFailoverWithSource(resp, b.Nick, reset, "hit 429", true, precise)
+		if reset, precise, longBound, full := codexExhaustion429(resp, c.now()); full {
+			return c.parkAndFailoverEntry(resp, b.Nick, "hit 429", true, credentialParkEntry{
+				reset:           reset,
+				windowFact:      precise,
+				longWindowBound: longBound,
+			})
 		}
 	}
 	// Classify the original upstream status before any branch rewrites it to a
@@ -3253,9 +3257,13 @@ func (c *Controller) modifyResponse(resp *http.Response, b backend.Backend, verd
 	if (resp.StatusCode < 200 || resp.StatusCode >= 300) &&
 		!isCredentialRejected(resp.StatusCode) &&
 		!(resp.StatusCode == anthropicOverloadStatusCode && isNativeAnthropicBackend(b)) {
-		if reset, precise, full := c.statuslessFailureBound(resp, b); full {
-			return c.parkAndFailoverWithSource(resp, b.Nick, reset,
-				fmt.Sprintf("returned %d with a full quota window", resp.StatusCode), true, precise)
+		if reset, precise, longBound, full := c.statuslessFailureBound(resp, b); full {
+			return c.parkAndFailoverEntry(resp, b.Nick,
+				fmt.Sprintf("returned %d with a full quota window", resp.StatusCode), true, credentialParkEntry{
+					reset:           reset,
+					windowFact:      precise,
+					longWindowBound: longBound,
+				})
 		}
 	}
 
@@ -3402,9 +3410,11 @@ func inboundRequestDetails(req *http.Request) (method, path string) {
 // ModifyResponse runs; reading its headers here also covers direct callers
 // and keeps classification tied to the original upstream response. Only a
 // fresh, eligible, statusless window at the cap contributes a bound.
-func (c *Controller) statuslessFailureBound(resp *http.Response, b backend.Backend) (time.Time, bool, bool) {
+// longWindowBound reports whether the eligible weekly window supplied the
+// selected bound.
+func (c *Controller) statuslessFailureBound(resp *http.Response, b backend.Backend) (reset time.Time, precise, longWindowBound, full bool) {
 	if isNativeAnthropicBackend(b) && resp.Header.Get(quota.HeaderUnifiedStatus) != "" {
-		return time.Time{}, false, false
+		return time.Time{}, false, false, false
 	}
 	now := c.now()
 	var snap quota.Snapshot
@@ -3443,18 +3453,20 @@ func (c *Controller) statuslessFailureBound(resp *http.Response, b backend.Backe
 		snap.AsOf = now
 	}
 	if snap.AsOf.IsZero() || now.Sub(snap.AsOf) > storeSnapshotFreshness {
-		return time.Time{}, false, false
+		return time.Time{}, false, false, false
 	}
 	var bound time.Time
-	full, precise := false, true
+	precise = true
+	longBlocks := poller.LongWindowBlocksExhaustion(b.BaseURL)
 	for _, w := range [...]struct {
 		util   *float64
 		status string
 		reset  *time.Time
 		use    bool
+		long   bool
 	}{
-		{snap.Unified5hUtilization, snap.Unified5hStatus, snap.Unified5hReset, true},
-		{snap.Unified7dUtilization, snap.Unified7dStatus, snap.Unified7dReset, poller.LongWindowBlocksExhaustion(b.BaseURL)},
+		{snap.Unified5hUtilization, snap.Unified5hStatus, snap.Unified5hReset, true, false},
+		{snap.Unified7dUtilization, snap.Unified7dStatus, snap.Unified7dReset, longBlocks, true},
 	} {
 		if !w.use || w.status != "" || w.util == nil || *w.util < exhaustionUtilizationThreshold {
 			continue
@@ -3467,10 +3479,13 @@ func (c *Controller) statuslessFailureBound(resp *http.Response, b backend.Backe
 		}
 		if !full || candidate.After(bound) {
 			bound = candidate
+			longWindowBound = w.long
+		} else if w.long && candidate.Equal(bound) {
+			longWindowBound = true
 		}
 		full = true
 	}
-	return bound, precise, full && bound.After(now)
+	return bound, precise, longWindowBound, full && bound.After(now)
 }
 
 // isCredentialRejected reports whether code means the backend's credential

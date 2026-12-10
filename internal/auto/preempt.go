@@ -184,8 +184,21 @@ func (p *Preemptor) tick() time.Duration {
 			// exhaustedUntilLocked deliberately does not create store-only
 			// exhaustion from it.
 			next := m.reset
+			// A legacy persisted weekly park may already cover a full,
+			// statusless long window even though longWindowBound was not
+			// persisted by the older binary. Do not let the precise 5h
+			// snapshot shorten that live park merely because the snapshot
+			// aged past storeSnapshotFreshness. This still requires live-park
+			// evidence and a future weekly reset; a statusless snapshot alone
+			// cannot make a member unavailable.
+			legacyLongBound := false
+			if m.livePark && !m.longWindowBound {
+				if longReset, ok := statuslessLongWindowReset(snap, now, m.longWindowBlocks, true); ok {
+					legacyLongBound = !m.reset.Before(longReset)
+				}
+			}
 			if qReset != nil && (next.IsZero() || qReset.Before(next)) &&
-				!m.longWindowBound {
+				!m.longWindowBound && !legacyLongBound {
 				next = *qReset
 			}
 			if longReset, ok := m.statuslessLongReset(snap, now); ok &&
@@ -351,13 +364,21 @@ func (c *Controller) preemptView() preemptView {
 }
 
 // statuslessLongWindowReset returns a future 7d reset only when the snapshot
-// is a fresh, full, statusless, chat-blocking window. The caller must supply
-// the independent live-park evidence; this helper never creates a park from a
-// store snapshot alone. Z.AI's monthly long window is excluded by
-// longWindowBlocks.
-func statuslessLongWindowReset(snap quota.Snapshot, now time.Time, longWindowBlocks bool) (time.Time, bool) {
+// is a full, statusless, chat-blocking window. By default the snapshot must
+// be fresh; allowStale is only for a legacy live park whose stored bound
+// already covers the future long reset. The caller must supply the independent
+// live-park evidence; this helper never creates a park from a store snapshot
+// alone. Z.AI's monthly long window is excluded by longWindowBlocks.
+func statuslessLongWindowReset(snap quota.Snapshot, now time.Time, longWindowBlocks, allowStale bool) (time.Time, bool) {
+	if snap.AsOf.IsZero() {
+		return time.Time{}, false
+	}
+	asOf := snap.AsOf
+	if allowStale {
+		asOf = now
+	}
 	if !longWindowBlocks || snap.Unified7dStatus != "" ||
-		!windowBlocks(snap.Unified7dUtilization, snap.Unified7dStatus, snap.Unified7dReset, snap.AsOf, now) ||
+		!windowBlocks(snap.Unified7dUtilization, snap.Unified7dStatus, snap.Unified7dReset, asOf, now) ||
 		snap.Unified7dReset == nil || !snap.Unified7dReset.After(now) {
 		return time.Time{}, false
 	}
@@ -372,7 +393,7 @@ func (m memberState) statuslessLongReset(snap quota.Snapshot, now time.Time) (ti
 	if !m.livePark {
 		return time.Time{}, false
 	}
-	return statuslessLongWindowReset(snap, now, m.longWindowBlocks)
+	return statuslessLongWindowReset(snap, now, m.longWindowBlocks, false)
 }
 
 // extendStatuslessLongParkLocked preserves the live-park evidence while a
@@ -402,7 +423,7 @@ func (c *Controller) extendStatuslessLongParkLocked(nick string) (credentialPark
 	}
 	b := c.backendAt(idx)
 	snap := c.store.Get(b.QuotaKey())
-	longReset, ok := statuslessLongWindowReset(snap, now, poller.LongWindowBlocksExhaustion(b.BaseURL))
+	longReset, ok := statuslessLongWindowReset(snap, now, poller.LongWindowBlocksExhaustion(b.BaseURL), false)
 	if !ok || reset.After(longReset) {
 		return credentialParkEntry{}, false, false
 	}
