@@ -145,6 +145,8 @@ jobs:
           )
       - name: Publish npm packages
         shell: bash
+        env:
+          NPM_CONFIG_LOGLEVEL: verbose
         run: |
           set -euo pipefail
           source lib/release.sh
