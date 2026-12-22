@@ -313,6 +313,12 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
+  .quota-scope {
+    color: var(--muted);
+    font-size: 10px;
+    line-height: 1;
+    white-space: nowrap;
+  }
 
   .status {
     display: inline-block;
@@ -883,6 +889,7 @@
     ordered.forEach(function (m, idx) {
       var tr = document.createElement('tr');
       tr.setAttribute('data-nick', m.nick);
+      tr.setAttribute('data-quota-scope', monthlyToolsScope(m) ? 'monthly-tools' : '');
 
       var tdN = document.createElement('td');
       tdN.className = 'nick';
@@ -1140,8 +1147,29 @@
   // fraction (null/undefined when the window has no data). Missing data
   // renders a muted "-"; present data renders a clamped progress bar with
   // a floored NN% label, so a sub-cap value never reads 100%. Reset times
-  // live in their own columns (see formatReset).
-  function renderQuota(cell, utilization) {
+  // live in their own columns (see formatReset). An optional scope adds a
+  // provider-specific, accessible detail beside the percentage.
+  var MONTHLY_TOOLS_SCOPE = {
+    label: 'monthly tools',
+    ariaLabel: 'Monthly tools allowance: Web Search, Web Reader, and Zread; not chat capacity.',
+    resetAriaLabel: 'Monthly tools reset for Web Search, Web Reader, and Zread.',
+  };
+
+  function monthlyToolsScope(member) {
+    var baseURL = member && typeof member.base_url === 'string'
+      ? member.base_url.toLowerCase() : '';
+    return baseURL.indexOf('api.z.ai') !== -1 || baseURL.indexOf('open.bigmodel.cn') !== -1
+      ? MONTHLY_TOOLS_SCOPE : null;
+  }
+
+  function quotaScopeForSnapshot(snapshot, scope, resetIsLive) {
+    if (!snapshot || !scope || !resetIsLive) return null;
+    var utilization = snapshot.unified_7d_utilization;
+    if (utilization == null || typeof utilization !== 'number' || isNaN(utilization)) return null;
+    return scope;
+  }
+
+  function renderQuota(cell, utilization, scope) {
     cell.textContent = '';
     if (utilization == null || typeof utilization !== 'number' || isNaN(utilization)) {
       var dash = document.createElement('span');
@@ -1168,6 +1196,16 @@
     pctLabel.className = 'quota-pct';
     pctLabel.textContent = label;
     wrap.appendChild(pctLabel);
+
+    if (scope) {
+      var scopeLabel = document.createElement('span');
+      scopeLabel.className = 'quota-scope';
+      scopeLabel.textContent = scope.label;
+      scopeLabel.setAttribute('role', 'note');
+      scopeLabel.setAttribute('aria-label', scope.ariaLabel);
+      scopeLabel.title = scope.ariaLabel;
+      wrap.appendChild(scopeLabel);
+    }
 
     cell.appendChild(wrap);
   }
@@ -1227,6 +1265,20 @@
     var pad = function (n) { return String(n).padStart(2, '0'); };
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
       ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  function applyLongReset(cell, iso, scope) {
+    var text = formatReset(iso, '7d');
+    var absolute = formatResetAbsolute(iso);
+    var live = resetLive(iso);
+    cell.textContent = text;
+    if (scope && live && text !== '-') {
+      cell.title = 'Monthly tools reset: ' + absolute;
+      cell.setAttribute('aria-label', scope.resetAriaLabel + ' Resets in ' + text + '.');
+    } else {
+      cell.title = absolute;
+      if (typeof cell.removeAttribute === 'function') cell.removeAttribute('aria-label');
+    }
   }
 
   function mkInput(type, field, placeholder) {
@@ -1580,6 +1632,11 @@
         // instead of the frozen at-cap value the quota store still holds.
         var iso5h = snap ? snap.unified_5h_reset : null;
         var isoLong = snap ? snap.unified_7d_reset : null;
+        var rowScope = tr.getAttribute('data-quota-scope') === 'monthly-tools'
+          ? MONTHLY_TOOLS_SCOPE : null;
+        var longLive = !!snap && resetLive(isoLong);
+        var longUtilization = longLive ? snap.unified_7d_utilization : null;
+        var longScope = quotaScopeForSnapshot(snap, rowScope, longLive);
         var cell5h = tr.querySelector('[data-role="quota-5h"]');
         if (cell5h) {
           renderQuota(cell5h, (snap && resetLive(iso5h)) ? snap.unified_5h_utilization : null);
@@ -1593,16 +1650,14 @@
         }
         var cellLong = tr.querySelector('[data-role="quota-long"]');
         if (cellLong) {
-          renderQuota(cellLong, (snap && resetLive(isoLong)) ? snap.unified_7d_utilization : null);
+          renderQuota(cellLong, longUtilization, longScope);
         }
         var resetLong = tr.querySelector('[data-role="reset-long"]');
         if (resetLong) {
           // The snapshot still uses unified_7d_* (right data shape for
-          // any long window); only the human label is monthly for Z.AI.
-          // formatReset('7d') returns the Xd/Yhr/Zmin branch, which is
-          // what a monthly reset needs.
-          resetLong.textContent = formatReset(isoLong, '7d');
-          resetLong.title = formatResetAbsolute(isoLong);
+          // any long window). Only a live Z.AI/Zhipu row gets the monthly
+          // tools association; other rows retain the generic reset detail.
+          applyLongReset(resetLong, isoLong, longScope);
         }
       });
     });

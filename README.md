@@ -1938,20 +1938,21 @@ How it behaves:
   percentages; its `session` window maps to 5h and `weekly` to 7d (reset
   timestamps are epoch seconds, not milliseconds). All three map onto the
   unified 5h / 7d utilization and reset fields.
-- **The long window is provider-aware — label *and* length.** The members
-  table renders the long-window column with a header the gateway supplies
-  per pool. For Anthropic, MiniMaxi, and Volcengine Ark it reads "7d" /
-  "7d reset"; for Z.ai / Zhipu it reads "monthly" / "monthly reset",
-  because the upstream `TIME_LIMIT` entry is the **monthly** quota, not a
-  7-day rolling window (the snapshot's `unified_7d_*` fields are still the
-  right data shape — only the human label moves). The lead-routing
-  elapsed-fraction divides by the matching **length** from the same
-  mapping (~30 days for Z.AI/Zhipu, 7 days otherwise; issue #140), so the
-  long-window lead reflects the monthly schedule rather than collapsing to
-  raw utilization. Any Z.AI
+- **The long window is provider-aware — row detail, not the headers.** The
+  members table keeps fixed `7/30D` / `7/30D reset` headers so a mixed pool
+  does not relabel itself when the active member changes. A live Z.ai / Zhipu
+  row labels its long-window value as **monthly tools** and its accessible
+  detail names Web Search, Web Reader, and Zread; the adjacent reset is
+  identified as the monthly tools reset. This is a tool budget, not monthly
+  chat capacity. Anthropic, MiniMaxi, and Volcengine Ark rows have no tools
+  label: their long window remains the weekly chat quota. The snapshot's
+  `unified_7d_*` fields are still the right data shape. Lead-routing's
+  elapsed-fraction divides by the matching **length** (~30 days for
+  Z.AI/Zhipu, 7 days otherwise; issue #140), so the long-window lead reflects
+  the monthly schedule rather than collapsing to raw utilization. Any Z.AI
   response that contains only one of `TOKENS_LIMIT` / `TIME_LIMIT` still
-  produces a usable snapshot, so an exhausted 5h window no longer hides
-  the monthly reset from the operator.
+  produces a usable snapshot, so an exhausted 5h window no longer hides the
+  monthly reset from the operator.
 - **Failure is silent and non-destructive.** A network error, non-`200`, or
   unparseable body is logged and skipped; the last good snapshot survives.
   For Volcengine, absent `VOLC_ACCESSKEY` or `VOLC_SECRETKEY` is treated the
