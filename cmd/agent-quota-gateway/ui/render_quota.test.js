@@ -6,18 +6,18 @@ const vm = require('node:vm');
 
 const html = fs.readFileSync(`${__dirname}/index.html`, 'utf8');
 const start = html.indexOf('  function concurrencyInputAction(');
-const end = html.indexOf('  // resetLive', start);
+const end = html.indexOf('  function mkInput(', start);
 assert.ok(start >= 0 && end > start, 'dashboard quota and worker renderers exist');
 assert.ok(!html.includes('data-role="serving"'), 'serving appears only in the Status badge');
 
 function element() {
   const classes = new Set();
-  return {
+  const node = {
     children: [],
     style: {},
-    textContent: '',
     attributes: {},
     setAttribute(name, value) { this.attributes[name] = String(value); },
+    removeAttribute(name) { delete this.attributes[name]; },
     classList: {
       add(name) { classes.add(name); },
       remove(name) { classes.delete(name); },
@@ -25,6 +25,15 @@ function element() {
     },
     appendChild(child) { this.children.push(child); },
   };
+  let textContent = '';
+  Object.defineProperty(node, 'textContent', {
+    get() { return textContent; },
+    set(value) {
+      textContent = String(value);
+      if (textContent === '') node.children.length = 0;
+    },
+  });
+  return node;
 }
 class FixedDate extends Date {
   static now() { return Date.parse('2026-01-01T00:00:00Z'); }
@@ -43,8 +52,11 @@ vm.runInContext(`${html.slice(start, end)};
   this.applyStatusPresentation = applyStatusPresentation;
   this.showsReprobe = showsReprobe;
   this.applyWorkerPresentation = applyWorkerPresentation;
+  this.monthlyToolsScope = monthlyToolsScope;
+  this.quotaScopeForSnapshot = quotaScopeForSnapshot;
   this.renderQuota = renderQuota;
-  this.formatReset = formatReset;`, context);
+  this.formatReset = formatReset;
+  this.applyLongReset = applyLongReset;`, context);
 
 const orderedStart = html.indexOf('  function orderedMembers(');
 const orderedEnd = html.indexOf('\n  function renderMembers(', orderedStart);
@@ -68,6 +80,63 @@ for (const [utilization, expected] of [[0.995, '99%'], [1, '100%']]) {
   const label = cell.children[0].children[1].textContent;
   assert.equal(label, expected, `utilization ${utilization}`);
 }
+const zaiMember = { base_url: 'https://api.z.ai/api/anthropic' };
+const zhipuMember = { base_url: 'https://open.bigmodel.cn/api/anthropic' };
+const chatMember = { base_url: 'https://api.anthropic.com' };
+const zaiScope = context.monthlyToolsScope(zaiMember);
+assert.ok(zaiScope, 'Z.ai member gets a monthly tools scope');
+assert.strictEqual(context.monthlyToolsScope(zhipuMember), zaiScope, 'Zhipu member shares the tools scope');
+assert.equal(context.monthlyToolsScope(chatMember), null, 'weekly chat member has no tools scope');
+assert.match(zaiScope.ariaLabel, /Web Search, Web Reader, and Zread/);
+assert.match(zaiScope.ariaLabel, /not chat capacity/);
+
+const longSnapshot = {
+  unified_7d_utilization: 1,
+  unified_7d_reset: '2026-01-02T00:00:00Z',
+};
+assert.strictEqual(
+  context.quotaScopeForSnapshot(longSnapshot, zaiScope, true),
+  zaiScope,
+  'live Z.ai long quota gets the tools scope',
+);
+assert.equal(
+  context.quotaScopeForSnapshot(longSnapshot, null, true),
+  null,
+  'active weekly chat member does not inherit a tools scope',
+);
+assert.equal(
+  context.quotaScopeForSnapshot({ unified_7d_reset: longSnapshot.unified_7d_reset }, zaiScope, true),
+  null,
+  'missing long utilization carries no tools badge',
+);
+assert.equal(
+  context.quotaScopeForSnapshot(longSnapshot, zaiScope, false),
+  null,
+  'expired long quota carries no tools badge',
+);
+
+const scopedCell = element();
+context.renderQuota(scopedCell, 1, zaiScope);
+assert.equal(scopedCell.children[0].children[1].textContent, '100%');
+assert.equal(scopedCell.children[0].children[2].textContent, 'monthly tools');
+assert.match(scopedCell.children[0].children[2].attributes['aria-label'], /Web Search, Web Reader, and Zread/);
+context.renderQuota(scopedCell, 0.05, null);
+assert.equal(scopedCell.children[0].children[1].textContent, '5%', 'poll refresh updates the percentage');
+assert.equal(scopedCell.children[0].children.length, 2, 'poll refresh clears the old tools badge');
+const chatCell = element();
+context.renderQuota(chatCell, 0.42, context.monthlyToolsScope(chatMember));
+assert.equal(chatCell.children[0].children[1].textContent, '42%', 'weekly chat long quota remains visible');
+assert.equal(chatCell.children[0].children.length, 2, 'weekly chat row has no tools badge');
+
+const resetCell = element();
+context.applyLongReset(resetCell, longSnapshot.unified_7d_reset, zaiScope);
+assert.match(resetCell.title, /^Monthly tools reset:/);
+assert.match(resetCell.attributes['aria-label'], /Web Search, Web Reader, and Zread/);
+context.applyLongReset(resetCell, '2025-12-31T00:00:00Z', zaiScope);
+assert.equal(resetCell.textContent, '-');
+assert.equal(resetCell.title, '', 'expired reset clears its title');
+assert.equal(resetCell.attributes['aria-label'], undefined, 'expired reset clears its accessible tools label');
+
 assert.equal(context.formatReset('2026-01-01T01:30:00Z', '5h'), '1h 30m');
 
 assert.equal(context.showConcurrencyControl(1), false, 'single-member pool has no concurrency control');
