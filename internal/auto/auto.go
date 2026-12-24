@@ -143,6 +143,15 @@ type credentialProbeCall struct {
 	verdict CredentialVerdict
 }
 
+// credentialProbeKey identifies one probed credential. The nick alone is not
+// enough: a rotation keeps the nick, and a verdict on the old credential, cached
+// or still in flight, says nothing about the new one (issue #394). It holds the
+// credential itself, so it stays in memory and is never logged or persisted.
+type credentialProbeKey struct {
+	quotaKey   string
+	credential string
+}
+
 type credentialProbeCacheEntry struct {
 	verdict CredentialVerdict
 	until   time.Time
@@ -198,12 +207,12 @@ type Pools struct {
 	reprobeCalls map[string]*reprobeCall
 
 	// credentialProbeMu guards the request-path credential checks keyed by
-	// QuotaKey. They are separate from operator reprobes: this path returns a
-	// verdict only and never writes the quota store.
+	// QuotaKey plus credential. They are separate from operator reprobes: this
+	// path returns a verdict only and never writes the quota store.
 	credentialProbeMu    sync.Mutex
 	credentialProbe      CredentialProbe
-	credentialProbeCalls map[string]*credentialProbeCall
-	credentialProbeCache map[string]credentialProbeCacheEntry
+	credentialProbeCalls map[credentialProbeKey]*credentialProbeCall
+	credentialProbeCache map[credentialProbeKey]credentialProbeCacheEntry
 }
 
 // SetPoller attaches the quota poller whose per-pool liveness decides whether
@@ -219,7 +228,7 @@ func (p *Pools) SetPoller(pl *poller.Poller) {
 func (p *Pools) SetCredentialProbe(probe CredentialProbe) {
 	p.credentialProbeMu.Lock()
 	p.credentialProbe = probe
-	p.credentialProbeCache = make(map[string]credentialProbeCacheEntry)
+	p.credentialProbeCache = make(map[credentialProbeKey]credentialProbeCacheEntry)
 	p.credentialProbeMu.Unlock()
 }
 
@@ -245,8 +254,8 @@ func NewPools(reg *backend.Registry, store *quota.Store, now func() time.Time, l
 		store:                store,
 		now:                  now,
 		logOut:               logOut,
-		credentialProbeCalls: make(map[string]*credentialProbeCall),
-		credentialProbeCache: make(map[string]credentialProbeCacheEntry),
+		credentialProbeCalls: make(map[credentialProbeKey]*credentialProbeCall),
+		credentialProbeCache: make(map[credentialProbeKey]credentialProbeCacheEntry),
 	}
 	for _, c := range byPool {
 		p.wireCredentialParkPropagation(c)
@@ -913,7 +922,8 @@ func (p *Pools) addMemberLocked(name, normalized, credential, baseURL string, pl
 // An existing member with the same credential is a true no-op. A different
 // credential may replace the member only when the nick is not shared by any
 // other pool; the declaration's base URL, priority, and disabled state are
-// retained by changing only its credential in a copy-on-write Spec. A new
+// retained by changing only its credential in a copy-on-write Spec. The swap
+// also releases the old credential's auth-rejection park (reconcileLocked). A new
 // member follows AddMember's existing base_url, placement, and bijection
 // validation. Every failure occurs before the registry/controller swap.
 func (p *Pools) UpsertMember(poolName, nick, credential, baseURL string, placement []string) (int, error) {
@@ -1685,12 +1695,7 @@ func (p *Pools) propagateCredentialParkAuthClear(originPool, nick string) {
 			continue
 		}
 		c.mu.Lock()
-		entry, had := c.credentialPark[nick]
-		if had && entry.authRejected {
-			delete(c.credentialPark, nick)
-			if reset, hasExhausted := c.exhausted[nick]; hasExhausted && reset.Equal(entry.reset) {
-				delete(c.exhausted, nick)
-			}
+		if c.releaseAuthRejectedParkLocked(nick) {
 			c.reanchorLocked()
 			c.notifyMutate()
 		}
@@ -1761,7 +1766,7 @@ func (p *Pools) wireCredentialParkPropagation(c *Controller) {
 
 // wireCredentialProbe gives every controller the same Pools-owned verifier,
 // including controllers created by runtime pool mutations. The closure keeps
-// the shared QuotaKey coalescing in Pools rather than creating one probe cache
+// the shared coalescing in Pools rather than creating one probe cache
 // per pool.
 func (p *Pools) wireCredentialProbe(c *Controller) {
 	c.credentialProbe = p.credentialVerdict
@@ -1774,12 +1779,12 @@ func (p *Pools) credentialNow() time.Time {
 	return time.Now()
 }
 
-// credentialVerdict coalesces concurrent checks for one physical member and
+// credentialVerdict coalesces concurrent checks for one member credential and
 // reuses only verdicts that leave the member serving. The probe callback runs
 // without any Pools or Controller lock held; a follower may stop waiting when
 // its own request is cancelled without affecting the leader.
 func (p *Pools) credentialVerdict(ctx context.Context, b backend.Backend) CredentialVerdict {
-	key := b.QuotaKey()
+	key := credentialProbeKey{quotaKey: b.QuotaKey(), credential: b.Credential}
 	now := p.credentialNow()
 
 	p.credentialProbeMu.Lock()
@@ -2058,7 +2063,7 @@ type Controller struct {
 	propagateAuthParkClear func(nick string)
 
 	// credentialProbe is wired by Pools so every controller shares one
-	// QuotaKey-coalesced verifier. A bare Controller has no probe and therefore
+	// coalesced verifier. A bare Controller has no probe and therefore
 	// treats a request-level auth response as inconclusive rather than parking.
 	credentialProbe CredentialProbe
 }
@@ -2171,9 +2176,19 @@ func NewController(reg *backend.Registry, poolName string, start int, store *quo
 // observations for removed members are pruned. If the active sticky member
 // left the pool, the pointer force-switches to the next healthy member (as on
 // a removal/429); a pool that just gained its first member anchors its pointer.
+//
+// A retained member whose credential changed loses its auth-rejection park: that
+// park is a fact about the credential just replaced, and nothing else retries
+// the member while a sibling serves (issue #394). Quota parks belong to the
+// account, so they stay. No sibling propagation is needed (or safe under
+// Pools.mu): a nick shared across pools cannot be rotated.
 // Caller holds c.mu.
 func (c *Controller) reconcileLocked(reg *backend.Registry) {
 	c.reg = reg
+	previousCredential := make(map[string]string, len(c.members))
+	for _, m := range c.members {
+		previousCredential[m.Nick] = m.Credential
+	}
 	nicks := reg.PoolNicks(c.name()) // sorted
 	present := make(map[string]bool, len(nicks))
 	members := make([]memberEntry, 0, len(nicks))
@@ -2227,6 +2242,12 @@ func (c *Controller) reconcileLocked(reg *backend.Registry) {
 			delete(c.workerMember, worker)
 		}
 	}
+	authReleased := false
+	for _, m := range members {
+		if old, retained := previousCredential[m.Nick]; retained && old != m.Credential && c.releaseAuthRejectedParkLocked(m.Nick) {
+			authReleased = true
+		}
+	}
 	c.reconcileWorkerAffinityLocked()
 
 	switch {
@@ -2241,6 +2262,10 @@ func (c *Controller) reconcileLocked(reg *backend.Registry) {
 		if next, ok := c.firstHealthyNickLocked(); ok {
 			c.setActiveMemberLocked(next)
 		}
+	}
+	if authReleased {
+		c.reanchorLocked()
+		c.notifyMutate()
 	}
 }
 
@@ -2788,20 +2813,29 @@ func (c *Controller) ClearExhaustedNick(nick string) (cleared bool, releasedElse
 	return true, releasedElsewhere
 }
 
-// clearAuthRejectedPark retires only the auth-rejection park written for nick
-// and its matching exhausted record. A different exhausted reset may be a
-// quota park recorded while this request was in flight, so it is preserved.
-// The matching auth park is then released from sibling pools.
-func (c *Controller) clearAuthRejectedPark(nick string) bool {
-	c.mu.Lock()
+// releaseAuthRejectedParkLocked drops only the auth-rejection park written for
+// nick and its matching exhausted record, reporting whether there was one. An
+// exhausted record with a different reset is an independent quota park, so it is
+// preserved. Caller holds c.mu and owns the reanchor and notify.
+func (c *Controller) releaseAuthRejectedParkLocked(nick string) bool {
 	entry, ok := c.credentialPark[nick]
 	if !ok || !entry.authRejected {
-		c.mu.Unlock()
 		return false
 	}
 	delete(c.credentialPark, nick)
 	if reset, hasExhausted := c.exhausted[nick]; hasExhausted && reset.Equal(entry.reset) {
 		delete(c.exhausted, nick)
+	}
+	return true
+}
+
+// clearAuthRejectedPark retires nick's auth-rejection park here, then releases
+// the matching auth park from sibling pools.
+func (c *Controller) clearAuthRejectedPark(nick string) bool {
+	c.mu.Lock()
+	if !c.releaseAuthRejectedParkLocked(nick) {
+		c.mu.Unlock()
+		return false
 	}
 	c.reanchorLocked()
 	c.notifyMutate()
@@ -3268,8 +3302,9 @@ func (c *Controller) reanchorLocked() {
 //     credential probe when one is wired. Only a probe that also returns
 //     401/403 parks the backend and fails over; an accepted or inconclusive
 //     probe leaves the member serving and returns a credential-free diagnostic
-//     with the original status. A bare Controller has no probe and therefore
-//     takes the safe inconclusive path.
+//     with the original status. A confirmed rejection of a credential the
+//     member no longer uses is answered as inconclusive too (issue #394). A
+//     bare Controller has no probe and therefore takes the same path.
 //   - ChatGPT-Codex in-stream overload: a 2xx Responses SSE stream whose
 //     first decisive event is response.failed with server_is_overloaded
 //     ("Selected model is at capacity") becomes a synthetic same-member 503
@@ -3433,7 +3468,15 @@ func (c *Controller) modifyResponse(resp *http.Response, b backend.Backend, verd
 		// windowFact=false: no quota window is involved at all, so neither
 		// the store's freshness reconciliation nor the preemptor's precise
 		// reset may ever retire this park early.
-		return c.parkAndFailoverCredentialRejected(resp, b.Nick, c.now().Add(defaultExhaustionWindow), fmt.Sprintf("returned %d", resp.StatusCode))
+		res, current := c.recordCredentialRejection(b, c.now().Add(defaultExhaustionWindow))
+		if !current {
+			// The verdict is about a credential the member no longer uses, so
+			// it is inconclusive for the member as it stands (issue #394).
+			fmt.Fprintf(c.logOut, "auto[%s]: %s returned %d for a replaced credential — not parking\n", c.name(), b.Nick, resp.StatusCode)
+			rewriteCredentialDiagnostic(resp, CredentialInconclusive, method, path)
+			return nil
+		}
+		return c.failoverAfterPark(resp, b.Nick, fmt.Sprintf("returned %d", resp.StatusCode), res)
 	case isCodexBackend(b) && isCodexResponsesStream(resp):
 		// ChatGPT answers an at-capacity model with 200 and fails inside
 		// the stream; Codex ends the turn on that in-stream failure but
@@ -3686,22 +3729,17 @@ func (c *Controller) parkAndFailover(resp *http.Response, nick string, reset tim
 // — see that method's doc for what the flags mean and how propagation is
 // kept deadlock-free.
 func (c *Controller) parkAndFailoverWithSource(resp *http.Response, nick string, reset time.Time, reason string, storeUnrepresentable, windowFact bool) error {
-	return c.parkAndFailoverWithCause(resp, nick, reset, reason, storeUnrepresentable, windowFact, false)
+	return c.parkAndFailoverEntry(resp, nick, reason, storeUnrepresentable, credentialParkEntry{reset: reset, windowFact: windowFact})
 }
 
-func (c *Controller) parkAndFailoverCredentialRejected(resp *http.Response, nick string, reset time.Time, reason string) error {
-	return c.parkAndFailoverWithCause(resp, nick, reset, reason, true, false, true)
-}
-
-func (c *Controller) parkAndFailoverWithCause(resp *http.Response, nick string, reset time.Time, reason string, storeUnrepresentable, windowFact, authRejected bool) error {
-	return c.parkAndFailoverEntry(resp, nick, reason, storeUnrepresentable, credentialParkEntry{reset: reset, windowFact: windowFact, authRejected: authRejected})
-}
-
-// parkAndFailoverEntry is parkAndFailoverWithCause with the full
+// parkAndFailoverEntry is parkAndFailoverWithSource with the full
 // credentialPark entry, so a caller can stamp since (issue #249).
 func (c *Controller) parkAndFailoverEntry(resp *http.Response, nick string, reason string, storeUnrepresentable bool, entry credentialParkEntry) error {
-	res := c.record429Entry(nick, storeUnrepresentable, entry)
+	return c.failoverAfterPark(resp, nick, reason, c.record429Entry(nick, storeUnrepresentable, entry))
+}
 
+// failoverAfterPark rewrites resp for a park that has just been recorded as res.
+func (c *Controller) failoverAfterPark(resp *http.Response, nick, reason string, res record429Result) error {
 	if res.allExhausted {
 		if recovered := c.tryRecoverParked(); recovered != "" {
 			// Re-rotate sticky to the recovered member (it was moved off
@@ -3886,10 +3924,43 @@ func (c *Controller) record429WithCause(nick string, reset time.Time, storeUnrep
 // so a caller can stamp since (issue #249). entry.reset is the park bound
 // for c.exhausted as well.
 func (c *Controller) record429Entry(nick string, storeUnrepresentable bool, entry credentialParkEntry) record429Result {
-	reset := entry.reset
 	c.mu.Lock()
+	result := c.recordParkLocked(nick, storeUnrepresentable, entry)
+	c.mu.Unlock()
 
-	c.exhausted[nick] = reset
+	if storeUnrepresentable && c.propagatePark != nil {
+		c.propagatePark(nick, entry)
+	}
+	return result
+}
+
+// recordCredentialRejection records and propagates the auth-rejection park for
+// a confirmed 401/403 on b, unless b's credential is no longer the member's: the
+// request, or its probe, can outlive a rotation or removal, and parking then
+// would hold the new credential out for the old one's failure (issue #394). The
+// check shares one c.mu hold with the write, so a rotation either precedes it
+// (nothing is recorded) or follows it (reconcileLocked releases the park).
+// current is false when nothing was recorded.
+func (c *Controller) recordCredentialRejection(b backend.Backend, reset time.Time) (result record429Result, current bool) {
+	entry := credentialParkEntry{reset: reset, authRejected: true}
+	c.mu.Lock()
+	if member, ok := c.backendByNickLocked(b.Nick); !ok || member.Credential != b.Credential {
+		c.mu.Unlock()
+		return record429Result{}, false
+	}
+	result = c.recordParkLocked(b.Nick, true, entry)
+	c.mu.Unlock()
+
+	if c.propagatePark != nil {
+		c.propagatePark(b.Nick, entry)
+	}
+	return result, true
+}
+
+// recordParkLocked writes the park and moves the sticky pointer off nick when
+// needed. Caller holds c.mu, and propagates only after releasing it.
+func (c *Controller) recordParkLocked(nick string, storeUnrepresentable bool, entry credentialParkEntry) record429Result {
+	c.exhausted[nick] = entry.reset
 	if storeUnrepresentable {
 		c.credentialPark[nick] = entry
 	}
@@ -3909,11 +3980,6 @@ func (c *Controller) record429Entry(nick string, storeUnrepresentable bool, entr
 		next, soonest := c.soonestNickLocked()
 		c.setActiveMemberLocked(next)
 		result = record429Result{to: next, retryAfter: c.waitUntil(soonest), allExhausted: true}
-	}
-	c.mu.Unlock()
-
-	if storeUnrepresentable && c.propagatePark != nil {
-		c.propagatePark(nick, entry)
 	}
 	return result
 }

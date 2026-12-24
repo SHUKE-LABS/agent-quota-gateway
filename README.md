@@ -1046,8 +1046,10 @@ Commands target `LISTEN_ADDR` (or `127.0.0.1:8080` when it is unset); use
 credential-free, including its JSON form. `member add` always sends the
 credential through stdin and uses the atomic `upsert` contract: repeating the
 same credential is a no-op, while rotation is accepted only for a nick that is
-not shared by another pool. Existing base URL, priority, and disabled state are
-preserved; a supplied `--base-url` is used only for a new nick. For a new nick
+not shared by another pool. Rotation releases a credential-rejection park left
+by the old credential and keeps quota parks, so a repaired member can serve
+again at once. Existing base URL, priority, and disabled state are preserved; a
+supplied `--base-url` is used only for a new nick. For a new nick
 in an explicitly ordered pool, the CLI reads the redacted effective priority
 order and appends the nick at the end. A missing member removal is a successful
 no-op. Exit codes are `0` for success/no change, `1` for a gateway refusal,
