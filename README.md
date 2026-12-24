@@ -1490,6 +1490,12 @@ that section for the changed model.) The guarantees that follow:
   `/_gateway` requests to listed peer addresses plus loopback (see
   [Restricting admin writes](#restricting-admin-writes)). It is an address
   check on the TCP peer, not authentication.
+- A web page on another site cannot change gateway state through your browser:
+  a non-`GET`/`HEAD` `/_gateway` request gets `403` unless its
+  `Sec-Fetch-Site` is `same-origin` or `none`, or, when that header is absent,
+  its `Origin` matches the request's `Host`. Requests with neither header
+  (`curl`, the management CLI, scripts) pass. The check is always on, in
+  addition to `SHARED_WRITE_ALLOW`.
 
 ## Shared mode over Tailscale
 

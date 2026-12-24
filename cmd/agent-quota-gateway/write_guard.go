@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 
 	"github.com/shukebeta/agent-quota-gateway/internal/config"
@@ -31,18 +32,66 @@ func writeAllowMiddleware(allow []netip.Prefix, next http.Handler) http.Handler 
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead || !isGatewayPath(r.URL.Path) {
-			next.ServeHTTP(w, r)
+		if isGatewayWrite(r) && !peerAllowed(allow, r.RemoteAddr) {
+			refuseWrite(w, "this address may not change gateway state (SHARED_WRITE_ALLOW)")
 			return
 		}
-		if peerAllowed(allow, r.RemoteAddr) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusForbidden)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "this address may not change gateway state (SHARED_WRITE_ALLOW)"})
+		next.ServeHTTP(w, r)
 	})
+}
+
+// crossOriginMiddleware refuses a /_gateway write that a browser sent on
+// behalf of another site (issue #405). The write handlers parse any body as
+// JSON whatever its Content-Type, so a page on any site can send one as a
+// "simple" request: no CORS preflight, and the write lands even though the
+// page cannot read the answer. SHARED_WRITE_ALLOW cannot catch this, because
+// the peer is the operator's own machine. Always on, in both listen modes.
+//
+// Like writeAllowMiddleware, it must sit inside
+// backend.WorkerNamespaceMiddleware to see the rewritten path.
+func crossOriginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isGatewayWrite(r) && !sameOriginOrNonBrowser(r) {
+			refuseWrite(w, "cross-origin requests may not change gateway state")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sameOriginOrNonBrowser follows Go 1.25's http.CrossOriginProtection, which
+// the 1.24 toolchain does not have.
+//
+// Sec-Fetch-Site decides alone when present. Browsers send it only to
+// trustworthy origins, which covers loopback but not plain HTTP to an overlay
+// address, so in shared mode the Origin comparison is what protects writes.
+// curl, the management CLI and scripts send neither header and pass.
+//
+// A header that is present but empty is refused, not treated as absent.
+func sameOriginOrNonBrowser(r *http.Request) bool {
+	if values := r.Header.Values("Sec-Fetch-Site"); len(values) > 0 {
+		return values[0] == "same-origin" || values[0] == "none"
+	}
+	values := r.Header.Values("Origin")
+	if len(values) == 0 {
+		return true
+	}
+	// "null" (sandboxed frame, cross-origin redirect) parses without error to
+	// an empty host; without the check it would match an empty Host header.
+	origin, err := url.Parse(values[0])
+	return err == nil && origin.Host != "" && origin.Host == r.Host
+}
+
+func isGatewayWrite(r *http.Request) bool {
+	return r.Method != http.MethodGet && r.Method != http.MethodHead && isGatewayPath(r.URL.Path)
+}
+
+// refuseWrite answers 403 with the {"error"} body the UI banner and the
+// management CLI read.
+func refuseWrite(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
 func isGatewayPath(path string) bool {

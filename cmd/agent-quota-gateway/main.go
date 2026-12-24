@@ -386,11 +386,12 @@ func run(configFlag string) error {
 	// proxy's flusher still reach the real writer and SSE keeps streaming.
 	// Strip the reserved worker namespace before ServeMux path cleaning and
 	// before request logs capture the API path. The worker name is carried only
-	// in request context into the selector middleware. The SHARED_WRITE_ALLOW
-	// guard (issue #349) wraps the mux directly: inside the namespace strip so
-	// a namespaced /_gateway write is still caught, and inside logging so a
-	// denied write is logged with its 403.
-	handler := backend.WorkerNamespaceMiddleware(reqlog.Middleware(logging.Middleware(activity.Middleware(activityStore, writeAllowMiddleware(cfg.SharedWriteAllow, mux)))))
+	// in request context into the selector middleware. The two write guards —
+	// cross-origin (issue #405) and SHARED_WRITE_ALLOW (issue #349) — wrap the
+	// mux directly: inside the namespace strip so a namespaced /_gateway write
+	// is still caught, and inside logging so a denied write is logged with its
+	// 403.
+	handler := backend.WorkerNamespaceMiddleware(reqlog.Middleware(logging.Middleware(activity.Middleware(activityStore, crossOriginMiddleware(writeAllowMiddleware(cfg.SharedWriteAllow, mux))))))
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
