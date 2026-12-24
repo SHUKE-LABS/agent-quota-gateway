@@ -183,11 +183,11 @@ func TestIssue393_pollingSet(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newIssue393Fixture(t, tc.concurrency, tc.extra)
 			tc.setup(t, f)
-			affinities := len(f.c.workerAffinity)
+			active, affinities := f.c.Current(), len(f.c.workerAffinity)
 			if got := f.poll(); !slices.Equal(got, tc.want) {
 				t.Fatalf("polled %v; want %v", got, tc.want)
 			}
-			if f.c.Current() != "a" || len(f.c.workerAffinity) != affinities {
+			if f.c.Current() != active || len(f.c.workerAffinity) != affinities {
 				t.Fatalf("polling changed routing state: active=%q affinities=%v", f.c.Current(), f.c.workerAffinity)
 			}
 		})
@@ -198,21 +198,24 @@ func TestIssue393_pollingSet(t *testing.T) {
 	}
 }
 
-// A disabled sticky member is never polled. The member the pointer would move
-// to next carries the pool's liveness instead, so worker-only traffic, which
-// never moves the pointer, keeps the throttle absorb.
+// A disabled sticky member is never polled. The pointer moves off it at once
+// (issue #407), so its replacement carries the pool's liveness and worker-only
+// traffic, which never moves the pointer, keeps the throttle absorb.
 func TestIssue393_disabledStickyHandsOverLiveness(t *testing.T) {
 	for _, concurrency := range []int{1, 2} {
 		t.Run("concurrency="+strconv.Itoa(concurrency), func(t *testing.T) {
 			f := newIssue393Fixture(t, concurrency, nil)
 			f.disable(t, "a")
+			if got := f.c.Current(); got != "b" {
+				t.Fatalf("active after disabling a = %q; want b", got)
+			}
 			// Members present at construction start out marked; drop a's mark
 			// so a poll of it would show.
 			f.c.mu.Lock()
 			delete(f.c.poolLocalSnapshots, "a")
 			f.c.mu.Unlock()
 			if got := f.poll(); !slices.Equal(got, []string{"b"}) {
-				t.Fatalf("polled %v; want the stand-in b only", got)
+				t.Fatalf("polled %v; want the replacement b only", got)
 			}
 			f.c.mu.Lock()
 			_, local := f.c.poolLocalSnapshots["a"]
@@ -221,9 +224,9 @@ func TestIssue393_disabledStickyHandsOverLiveness(t *testing.T) {
 				t.Fatal("disabled sticky a gained a snapshot or local mark")
 			}
 			if st := f.pl.Status()["auto"]; st.LastSuccess == nil || st.Stale {
-				t.Fatalf("liveness = %+v; want fresh from the stand-in", st)
+				t.Fatalf("liveness = %+v; want fresh from the replacement", st)
 			}
-			if got := f.c.Current(); got != "a" {
+			if got := f.c.Current(); got != "b" {
 				t.Fatalf("active = %q; polling must not move the pointer", got)
 			}
 			resp := statuslessFailure(t, f.c, "b", http.StatusTooManyRequests)
@@ -238,6 +241,9 @@ func TestIssue393_disabledStickyHandsOverLiveness(t *testing.T) {
 		f.c.park("b", f.clock.now().Add(2*time.Hour))
 		f.c.park("c", f.clock.now().Add(time.Hour))
 		f.disable(t, "a")
+		if got := f.c.Current(); got != "c" {
+			t.Fatalf("active = %q; want the soonest enabled member c", got)
+		}
 		if got := f.poll(); !slices.Equal(got, []string{"c"}) {
 			t.Fatalf("polled %v; want the soonest enabled member c", got)
 		}

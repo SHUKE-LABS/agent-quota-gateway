@@ -385,6 +385,54 @@ func TestDisableEnableEndpoints(t *testing.T) {
 	post(t, srv.URL+"/_gateway/pool/auto/member/ghost/disable", http.StatusBadRequest)
 }
 
+// TestDisableEndpoint_movesStickyViews proves the pool and quota views name the
+// replacement right after the sticky member is disabled, with no request
+// routed in between (issue #407).
+func TestDisableEndpoint_movesStickyViews(t *testing.T) {
+	for _, concurrency := range []string{"1", "2"} {
+		t.Run("concurrency="+concurrency, func(t *testing.T) {
+			t.Setenv("AQG_POOL_AUTO_BACKEND_A", "sk-ant-a")
+			t.Setenv("AQG_POOL_AUTO_BACKEND_B", "sk-ant-b")
+			t.Setenv("AQG_POOL_AUTO_CONCURRENCY", concurrency)
+			pools := loadPools(t)
+			store := quota.NewStore()
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /_gateway/pool/{name}/member/{nick}/disable", disableMemberHandler(pools, configfile.PersistenceState{}))
+			mux.HandleFunc("/_gateway/pool", poolHandler(store, pools, nil))
+			mux.HandleFunc("/_gateway/quota", quotaHandler(store, pools, nil))
+			srv := httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+
+			views := map[string]string{
+				"/_gateway/pool?pool=auto":                "active",
+				"/_gateway/quota?backend=auto":            "active_backend",
+				"/_gateway/quota?backend=auto&worker=new": "active_backend",
+			}
+			check := func(want string) {
+				t.Helper()
+				for path, field := range views {
+					resp, err := http.Get(srv.URL + path)
+					if err != nil {
+						t.Fatalf("get %s: %v", path, err)
+					}
+					var body map[string]any
+					err = json.NewDecoder(resp.Body).Decode(&body)
+					resp.Body.Close()
+					if err != nil {
+						t.Fatalf("decode %s: %v", path, err)
+					}
+					if body[field] != want {
+						t.Errorf("%s %s = %v, want %s", path, field, body[field], want)
+					}
+				}
+			}
+			check("a")
+			post(t, srv.URL+"/_gateway/pool/auto/member/a/disable", http.StatusOK)
+			check("b")
+		})
+	}
+}
+
 // TestDisableEnableEndpoints_runtimeAdded proves that the disable/enable
 // endpoints accept a runtime-added member (the regression in #114 — the
 // membership gate previously validated only the static roster), and that the

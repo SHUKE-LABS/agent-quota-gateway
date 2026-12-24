@@ -1007,7 +1007,7 @@ restarting is the wrong tool.
 | `POST /_gateway/pool/{name}/priority` | Set the declared member order; body is a JSON array of nicks, highest ranked first. Partial lists append unlisted members in sorted order. Posting `[]` clears the declaration and restores sorted nick order. |
 | `POST /_gateway/pool/{name}/concurrency` | Set worker concurrency at runtime; body `{"concurrency": N}` with integer `N >= 1`. Values above the member count are accepted, as in config. Unknown pool → `404`; invalid value → `400`. A changed window reassigns affected workers on their next namespaced request and is written to `aqg.json` when config-file persistence is enabled. |
 | `GET /_gateway/pool` | Live member status. Each member includes `in_window` (whether it is in the current worker window; always `false` at concurrency `1`) and sorted `workers` (live worker observations targeting it, omitted when empty). Observations expire after one hour idle in both modes; at concurrency `1` the column lists resolved workers, while above `1` affinities outside the window remain listed until the worker's next request. Last-seen times are not persisted; loaded affinities receive a fresh hour. |
-| `POST /_gateway/pool/{name}/member/{nick}/disable` | Take a member (static or runtime-added) out of selection and failover |
+| `POST /_gateway/pool/{name}/member/{nick}/disable` | Take a member (static or runtime-added) out of selection and failover. Disabling the sticky member moves `active` at once to the first available member in effective order, or to the enabled member that resets soonest when none is available |
 | `POST /_gateway/pool/{name}/member/{nick}/enable` | Return a disabled member (static or runtime-added) to rotation |
 | `POST /_gateway/pool/{name}/member/{nick}/reprobe` | Re-query upstream quota for one member now, merge the fresh snapshot, and reconcile its park; see [Re-probing a member](#re-probing-a-member). Non-POST → `405`. |
 | `POST /_gateway/pool/{name}/member/{nick}` | Add a runtime member; body `{"credential": "...", "base_url": "...", "placement": [...]}`. `credential` and `base_url` are each optional when the nick is already a known subscription in another pool (resolved independently; ambiguous → `400`). Without `credential`, a given `base_url` must equal one the nick is already declared with, else `400`. `placement` is a JSON array of nicks (highest ranked first, must include the added nick) and is **required** when the target has an explicit order and no existing slot for that nick; rejected (`400`) for targets using the sorted default. Persisted with its credential. Add `"upsert": true` to request the CLI-safe atomic add/replace contract: credential is required; an identical existing credential is a no-op, a different credential may replace only an unshared nick, and the existing base URL, priority, and disabled declaration are retained. Without `upsert`, an existing nick remains a `409`. |
@@ -1961,10 +1961,9 @@ How it behaves:
 - **In-use members only.** Every 2 minutes the poller reads each pool's sticky
   member and, at concurrency above `1`, every other enabled member with a
   worker assignment less than an hour idle, each once per pool. Idle and
-  disabled members are not polled; while the sticky pointer rests on a disabled
-  member, the member it would move to next is polled in its place. An untracked
-  member (e.g. Anthropic) is skipped without affecting the pool's others, so
-  polling naturally tracks where traffic is going.
+  disabled members are not polled. An untracked member (e.g. Anthropic) is
+  skipped without affecting the pool's others, so polling naturally tracks
+  where traffic is going.
 - **Liveness follows the sticky member.** The pool's `poller` block and the
   z.ai throttle absorb depend on the sticky member's poll alone. Another
   member's poll updates only that member's snapshot; its failure is logged with
