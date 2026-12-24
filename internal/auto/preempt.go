@@ -507,7 +507,8 @@ func (c *Controller) PreemptTo(nick string) bool {
 // passed, which is looser than storeReconcilesParkLocked's freshness gate —
 // so a sibling reading the same frozen snapshot cannot always reconcile the
 // entry away on its own next read, and would otherwise disagree on `parked`
-// with the pool that just cleared it. Safe to call with c.mu released: tick's
+// with the pool that just cleared it. A sibling's own 401/403 entry is spared,
+// for the same reason the local one is. Safe to call with c.mu released: tick's
 // caller (p.controllers(), i.e. Pools.sortedControllers) already returns its
 // slice after releasing p.mu, so no lock is held here to invert against.
 func (c *Controller) noteRecovered(nick string) {
@@ -522,7 +523,7 @@ func (c *Controller) noteRecovered(nick string) {
 	c.mu.Unlock()
 
 	if clearedWindowFact && c.propagateParkClear != nil {
-		c.propagateParkClear(nick)
+		c.propagateParkClear(nick, true)
 	}
 }
 

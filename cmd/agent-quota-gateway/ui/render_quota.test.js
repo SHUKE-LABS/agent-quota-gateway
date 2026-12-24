@@ -362,7 +362,7 @@ vm.runInContext(`${html.slice(reprobeStart, reprobeEnd)}; this.reprobeMember = r
   await context.reprobeMember('auto', 'ccxe');
   assert.equal(refreshes.length, 2, 'still-exhausted reprobe refreshes the view');
   assert.equal(banners.length, 1, 'still-exhausted reprobe reports it');
-  assert.match(banners[0], /still reports "ccxe" exhausted/);
+  assert.match(banners[0], /"ccxe" stays out of rotation: its quota is still exhausted or its key was rejected/);
 
   reprobeReply = { ok: false, status: 502, body: { error: 'credential rejected' } };
   await context.reprobeMember('auto', 'ccxe');

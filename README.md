@@ -251,7 +251,8 @@ contract from nick, token prefix, hostname, or request body.
 - Error responses from upstream propagate to the client with the original
   status code, except those response paths handle specially: a `429` (quota),
   and a request-level `401`/`403`, which first gets an independent,
-  gateway-owned credential probe. A probe returning `401`/`403` confirms the
+  gateway-owned credential probe. A probe returning `401`/`403` (only `401` for
+  Z.ai / ZhipuAI, MiniMaxi, and Volcengine Ark) confirms the
   backend credential was rejected (revoked, expired, or pulled), so the pool
   fails over to a healthy member rather than sticking to a dead account. An
   accepted or inconclusive probe keeps the member serving and returns the
@@ -639,7 +640,13 @@ Codex weekly hello below is independent of member selection:
   snapshot alone keeps the member eligible.
 - **Dead-credential switch.** A member is parked for the conservative default
   window only when its request-level `401`/`403` is confirmed by an independent
-  gateway-owned probe; the pool then fails over. A dead account never emits a
+  gateway-owned probe; the pool then fails over. The probe is one minimal model
+  call with the member's own credential: the Codex hello for ChatGPT-Codex, a
+  `max_tokens: 1` Messages call for every other provider. For Z.ai / ZhipuAI,
+  MiniMaxi, and Volcengine Ark only a `401` confirms the rejection; a `403` is
+  inconclusive, because a healthy account may refuse the probe's Claude model
+  name. Their quota endpoints are not used: they do not report a dead key in the
+  HTTP status (issue #406). A dead account never emits a
   `429`, so without this the pool would stick to it and return the auth error
   to every client. If the same nick is a member of other pools,
   the park is copied into every one of them immediately (issue #254) — the
@@ -1307,7 +1314,10 @@ against the member's quota — unified headers only arrive on real responses.
 The fresh snapshot is merged into the store (absent windows carry forward).
 If it no longer rejects, the member's recorded park is dropped too, including
 a propagated credential park in sibling pools, and the member rejoins rotation
-through ordinary selection; the sticky pointer is not moved. If upstream still
+through ordinary selection; the sticky pointer is not moved. Volcengine Ark is
+the exception: its quota query is signed with the `VOLC_*` pair and proves nothing
+about the member's key, so a confirmed credential-rejection park stays and the
+answer is `healthy:false`; use "Clear park" once the key works. If upstream still
 rejects — a fresh `429` included — the new window and its reset are merged
 honestly and the member stays exhausted until that reset.
 
@@ -1319,7 +1329,8 @@ curl -X POST 'http://127.0.0.1:8080/_gateway/pool/auto/member/a/reprobe'
 {"pool":"auto","nick":"a","healthy":true,"unified_status":"allowed","unified_5h_utilization":0.01,"unified_7d_utilization":0,"unified_5h_reset":"2026-10-11T23:00:00Z","unified_7d_reset":"2026-10-18T10:00:00Z"}
 ```
 
-`healthy:false` is a successful re-probe that confirmed exhaustion. Errors:
+`healthy:false` is a successful re-probe after which the member stays out of
+rotation: its quota is exhausted, or an Ark credential-rejection park remains. Errors:
 unknown pool `404`, unknown nick `400`, disabled member `409`; a failed query
 returns `502` with `"credential rejected"` (`401`/`403`), `"no quota signal"`
 (a response without quota headers; a non-2xx one adds its status, e.g.
@@ -1883,7 +1894,7 @@ when real traffic flows. The gateway issues no synthetic quota-refresh
 requests against the Messages API — if no client has hit the pool recently,
 the snapshot is stale by exactly that gap. A request-level auth failure may
 trigger the separate bounded, status-only credential check; it does not
-update quota state or affect routing unless it confirms `401`/`403`.
+update quota state or affect routing unless it confirms the rejection.
 Codex weekly resets use the separate hello described below.
 
 Z.ai / ZhipuAI, MiniMaxi, and Volcengine Ark backends are kept fresh
@@ -2026,9 +2037,10 @@ store and the member re-parks.
 poller-tracked member through the same proprietary quota endpoint the
 poller uses (cheap, non-billable, returns utilization + precise reset). A
 member whose probe no longer satisfies the freshness/exhaustion predicate
-is unparked; the request is then routed to it (response rewritten to
-503 — the normal switch shape) instead of being forwarded as the
-upstream 429. Anthropic is intentionally not quota-probed here — its 429s
+is unparked, except that an Ark member parked for a rejected credential stays
+parked, because Ark's quota query does not use the member's key. The request
+is then routed to the unparked member (response rewritten to 503 — the normal
+switch shape) instead of being forwarded as the upstream 429. Anthropic is intentionally not quota-probed here — its 429s
 already carry precise resets and organic traffic refreshes the store. The
 separate request-path credential check runs only after a client-facing
 `401`/`403`.
@@ -2068,7 +2080,8 @@ probe-eligible member (issue #242):
 - **Safety guards.** Identical to the request-path probe: failed probe
   (network error, non-`200`, no provider match) leaves the park intact;
   a probe whose snapshot still satisfies `snapRejects` leaves the park
-  intact; a frozen / stale store entry never produces a decision (the
+  intact; an Ark credential-rejection park is never cleared by a quota probe; a
+  frozen / stale store entry never produces a decision (the
   store-driven reconciliation path above is what covers that case).
 - **No-op when healthy.** A pool with no parked non-active member
   performs zero upstream probes per tick — the "healthy pool pays no
