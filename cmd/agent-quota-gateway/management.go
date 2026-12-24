@@ -413,6 +413,10 @@ func writeManagementUsage(stderr io.Writer) {
 	fmt.Fprintln(stderr, "       agent-quota-gateway [--gateway ORIGIN] pool ls [--json]")
 	fmt.Fprintln(stderr, "       agent-quota-gateway [--gateway ORIGIN] member add POOL NICK --credential-stdin [--base-url URL]")
 	fmt.Fprintln(stderr, "       agent-quota-gateway [--gateway ORIGIN] member rm POOL NICK")
+	fmt.Fprintln(stderr, "")
+	fmt.Fprintln(stderr, "member add always sends the credential, also for a nick another pool already holds.")
+	fmt.Fprintln(stderr, "Only the HTTP API can omit it for such a nick, and then base_url must be omitted")
+	fmt.Fprintln(stderr, "or equal one the nick is already declared with.")
 }
 
 func writeManagementError(stderr io.Writer, err *managementError) int {
