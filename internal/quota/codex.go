@@ -69,9 +69,12 @@ func CodexReachedType(resp *http.Response) string {
 //
 // reset-at (absolute unix seconds) is precise; reset-after-seconds is a
 // fallback — now+secs resolved against the observe-time now — flagged as such
-// so a fresh fallback never overwrites a reset that is already known (issue
-// #311). Absent or unparseable headers leave nil fields — never invented
-// values.
+// so a fresh fallback never overwrites a known reset that is still ahead
+// (issues #311, #395). Absent or unparseable headers leave nil fields — never
+// invented values.
+//
+// AsOf is left zero. A caller overlaying the result must stamp its own
+// snapshot's AsOf from the same now: fallbackSupersedes compares the two.
 //
 // The Backend field is left empty (same contract as Extract): the caller
 // files the snapshot under the key it chooses.
@@ -104,9 +107,11 @@ func ExtractCodex(h http.Header, now time.Time) Snapshot {
 //
 //   - resets: precise values (absolute reset-at, fallback flag false) always
 //     win; a drift-prone reset-after-seconds fallback is adopted only when no
-//     prior reset is known, and never overwrites one that is — each fallback
-//     is now+secs resolved at observe time, so letting it overwrite would
-//     drift the stored reset on every response.
+//     prior reset is known or the known one has elapsed by s.AsOf — each
+//     fallback is now+secs resolved at observe time, so letting it overwrite
+//     a reset still ahead would drift the stored reset on every response,
+//     while refusing it after that reset has passed would pin the window to
+//     the past (issue #395; see fallbackSupersedes).
 //
 // The prev read is best-effort and may be stale under concurrent responses
 // to the same nick; these reset rules are therefore advisory at this layer.
@@ -121,7 +126,7 @@ func (s *Snapshot) OverlayCodex(prev, c Snapshot) {
 	s.Unified5hReset, s.unified5hResetIsFallback = overlayCodexReset(
 		s.Unified5hReset, s.unified5hResetIsFallback,
 		prev.Unified5hReset, prev.unified5hResetIsFallback,
-		c.Unified5hReset, c.unified5hResetIsFallback)
+		c.Unified5hReset, c.unified5hResetIsFallback, s.AsOf)
 	if c.Unified5hWindowMinutes != nil {
 		s.Unified5hWindowMinutes = c.Unified5hWindowMinutes
 	} else if s.Unified5hWindowMinutes == nil && prev.Unified5hWindowMinutes != nil {
@@ -135,7 +140,7 @@ func (s *Snapshot) OverlayCodex(prev, c Snapshot) {
 	s.Unified7dReset, s.unified7dResetIsFallback = overlayCodexReset(
 		s.Unified7dReset, s.unified7dResetIsFallback,
 		prev.Unified7dReset, prev.unified7dResetIsFallback,
-		c.Unified7dReset, c.unified7dResetIsFallback)
+		c.Unified7dReset, c.unified7dResetIsFallback, s.AsOf)
 	if c.Unified7dWindowMinutes != nil {
 		s.Unified7dWindowMinutes = c.Unified7dWindowMinutes
 	} else if s.Unified7dWindowMinutes == nil && prev.Unified7dWindowMinutes != nil {
@@ -145,15 +150,15 @@ func (s *Snapshot) OverlayCodex(prev, c Snapshot) {
 
 // overlayCodexReset applies OverlayCodex's reset-class precedence for one
 // window and returns the resulting value and fallback flag. See OverlayCodex
-// for the rationale; the cases in order are: precise wins, first-time
-// fallback adoption, fallback never overwrites a known reset, carry absent
-// forward from prev, and leave s untouched when neither c nor prev
-// contributes.
-func overlayCodexReset(sVal *time.Time, sFB bool, pVal *time.Time, pFB bool, cVal *time.Time, cFB bool) (*time.Time, bool) {
+// for the rationale; the cases in order are: precise wins, fallback adoption
+// (no known reset, or an elapsed one), fallback never overwrites a known reset
+// otherwise, carry absent forward from prev, and leave s untouched when
+// neither c nor prev contributes.
+func overlayCodexReset(sVal *time.Time, sFB bool, pVal *time.Time, pFB bool, cVal *time.Time, cFB bool, asOf time.Time) (*time.Time, bool) {
 	switch {
 	case cVal != nil && !cFB:
 		return cVal, false
-	case cVal != nil && pVal == nil:
+	case cVal != nil && (pVal == nil || fallbackSupersedes(*pVal, *cVal, asOf)):
 		return cVal, cFB
 	case cVal != nil:
 		return pVal, pFB
@@ -162,6 +167,21 @@ func overlayCodexReset(sVal *time.Time, sFB bool, pVal *time.Time, pFB bool, cVa
 	default:
 		return sVal, sFB
 	}
+}
+
+// fallbackSupersedes reports whether a reset-after-seconds fallback observed
+// at asOf may replace the known reset prior: only when prior has elapsed and
+// fallback is still ahead. The first condition keeps the #311 drift out — once
+// adopted, a fallback is itself ahead of asOf and holds for the rest of its
+// window. Without the exception, the first reset learned would outlive its
+// window for good, hiding live usage and reading as a recovery to the
+// preemptor (issue #395). The second keeps reset-after-seconds: 0 from
+// swapping one elapsed reset for another.
+//
+// A zero asOf (observation time unknown) keeps prior: every real reset is
+// after it.
+func fallbackSupersedes(prior, fallback, asOf time.Time) bool {
+	return !prior.After(asOf) && fallback.After(asOf)
 }
 
 // parseCodexPercent turns an integer-percent header into a utilization
@@ -181,7 +201,7 @@ func parseCodexPercent(v string) *float64 {
 // parseCodexReset resolves a window's reset and reports whether the value is
 // a fallback: absolute unix seconds from resetAt when usable (precise, false);
 // else now+seconds from resetAfter (fallback, true — drift-prone, only
-// adopted when no prior reset is known); else (nil, false).
+// adopted when no prior reset is known or it has elapsed); else (nil, false).
 func parseCodexReset(resetAt, resetAfter string, now time.Time) (*time.Time, bool) {
 	if t := parseUnixTime(resetAt); t != nil {
 		return t, false

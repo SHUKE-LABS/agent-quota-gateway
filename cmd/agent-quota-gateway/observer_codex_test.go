@@ -183,3 +183,45 @@ func TestQuotaObserver_codexWeeklyParkBoundIsStampedBeforePersist(t *testing.T) 
 		})
 	}
 }
+
+// TestQuotaObserver_codexElapsedReset drives issue #395 through the real
+// observer: a fallback replaces a stored reset that has elapsed, but
+// reset-after-seconds: 0 does not. The latter holds only because the observer
+// resolves fallbacks against the snapshot's own AsOf.
+func TestQuotaObserver_codexElapsedReset(t *testing.T) {
+	for _, tc := range []struct {
+		name, resetAfter string
+		wantReplaced     bool
+	}{
+		{"live fallback replaces", "14400", true},
+		{"zero-second fallback does not", "0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, pools, seat1 := codexTestPools(t)
+			elapsed := time.Now().Add(-time.Hour).UTC()
+			store.Put("seat1", quota.Snapshot{
+				Unified5hReset: &elapsed,
+				Unified7dReset: &elapsed,
+				AsOf:           elapsed.Add(-time.Hour),
+			})
+
+			quotaObserver(store, pools)(observerResp(seat1, http.StatusOK, map[string]string{
+				"x-codex-primary-used-percent":          "10",
+				"x-codex-primary-reset-after-seconds":   tc.resetAfter,
+				"x-codex-secondary-used-percent":        "10",
+				"x-codex-secondary-reset-after-seconds": tc.resetAfter,
+			}))
+
+			snap := store.Get("seat1")
+			want := elapsed
+			if tc.wantReplaced {
+				want = snap.AsOf.Add(4 * time.Hour)
+			}
+			for window, got := range map[string]*time.Time{"5h": snap.Unified5hReset, "7d": snap.Unified7dReset} {
+				if got == nil || !got.Equal(want) {
+					t.Errorf("%s reset=%v, want %v", window, got, want)
+				}
+			}
+		})
+	}
+}

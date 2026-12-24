@@ -301,6 +301,92 @@ func TestMerge_fallbackResetNeverOverwritesKnownReset(t *testing.T) {
 	}
 }
 
+// TestCodexFallbackReset_elapsedPrior pins issue #395 for both windows and
+// both gates: OverlayCodex, and Store.Merge alone (the authoritative one). A
+// fallback replaces a prior reset only when that reset has elapsed by the
+// snapshot's AsOf and the fallback has not.
+func TestCodexFallbackReset_elapsedPrior(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0).UTC()
+	at := func(d time.Duration) *time.Time { r := t0.Add(d); return &r }
+
+	windows := []struct {
+		name string
+		snap func(asOf time.Time, reset *time.Time, fallback bool) Snapshot
+		read func(Snapshot) (*time.Time, bool)
+	}{
+		{"5h", func(asOf time.Time, reset *time.Time, fallback bool) Snapshot {
+			return Snapshot{AsOf: asOf, Unified5hReset: reset, unified5hResetIsFallback: fallback}
+		}, func(s Snapshot) (*time.Time, bool) { return s.Unified5hReset, s.unified5hResetIsFallback }},
+		{"7d", func(asOf time.Time, reset *time.Time, fallback bool) Snapshot {
+			return Snapshot{AsOf: asOf, Unified7dReset: reset, unified7dResetIsFallback: fallback}
+		}, func(s Snapshot) (*time.Time, bool) { return s.Unified7dReset, s.unified7dResetIsFallback }},
+	}
+	gates := []struct {
+		name  string
+		apply func(prev, next Snapshot) Snapshot
+	}{
+		{"overlay", func(prev, next Snapshot) Snapshot {
+			c := next
+			c.AsOf = time.Time{} // ExtractCodex leaves it zero
+			s := Snapshot{AsOf: next.AsOf}
+			s.OverlayCodex(prev, c)
+			return s
+		}},
+		{"merge", func(prev, next Snapshot) Snapshot {
+			store := NewStore()
+			store.Merge("seat", prev)
+			store.Merge("seat", next)
+			return store.Get("seat")
+		}},
+	}
+	cases := []struct {
+		name         string
+		prior        *time.Time
+		priorFB      bool
+		asOf         time.Time
+		next         *time.Time
+		nextFB       bool
+		want         *time.Time
+		wantFallback bool
+	}{
+		{"elapsed fallback prior replaced", at(time.Hour), true, t0.Add(2 * time.Hour), at(6 * time.Hour), true, at(6 * time.Hour), true},
+		{"elapsed precise prior replaced", at(time.Hour), false, t0.Add(2 * time.Hour), at(6 * time.Hour), true, at(6 * time.Hour), true},
+		{"prior elapsing exactly at AsOf replaced", at(time.Hour), true, t0.Add(time.Hour), at(6 * time.Hour), true, at(6 * time.Hour), true},
+		{"future fallback prior kept", at(3 * time.Hour), true, t0.Add(2 * time.Hour), at(6 * time.Hour), true, at(3 * time.Hour), true},
+		{"future precise prior kept", at(3 * time.Hour), false, t0.Add(2 * time.Hour), at(6 * time.Hour), true, at(3 * time.Hour), false},
+		{"zero-second fallback replaces nothing", at(time.Hour), false, t0.Add(2 * time.Hour), at(2 * time.Hour), true, at(time.Hour), false},
+		{"zero AsOf keeps prior", at(time.Hour), false, time.Time{}, at(6 * time.Hour), true, at(time.Hour), false},
+		{"precise replaces elapsed prior", at(time.Hour), true, t0.Add(2 * time.Hour), at(6 * time.Hour), false, at(6 * time.Hour), false},
+		{"precise replaces future prior", at(3 * time.Hour), true, t0.Add(2 * time.Hour), at(6 * time.Hour), false, at(6 * time.Hour), false},
+	}
+	for _, w := range windows {
+		for _, g := range gates {
+			for _, tc := range cases {
+				t.Run(w.name+"/"+g.name+"/"+tc.name, func(t *testing.T) {
+					got, fb := w.read(g.apply(w.snap(t0, tc.prior, tc.priorFB), w.snap(tc.asOf, tc.next, tc.nextFB)))
+					if got == nil || !got.Equal(*tc.want) || fb != tc.wantFallback {
+						t.Errorf("reset=(%v, fallback=%v), want (%v, %v)", got, fb, tc.want, tc.wantFallback)
+					}
+				})
+			}
+
+			// The adopted fallback anchors the new window: later, drifting
+			// fallbacks inside it must not move it (#311 still holds).
+			t.Run(w.name+"/"+g.name+"/no drift after replacement", func(t *testing.T) {
+				s := w.snap(t0, at(time.Hour), true)
+				for i := 0; i < 3; i++ {
+					asOf := t0.Add(2*time.Hour + time.Duration(i)*time.Minute)
+					next := asOf.Add(4 * time.Hour)
+					s = g.apply(s, w.snap(asOf, &next, true))
+					if got, _ := w.read(s); got == nil || !got.Equal(*at(6 * time.Hour)) {
+						t.Fatalf("response %d: reset=%v, want %v", i, got, at(6*time.Hour))
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestOverlayCodex_jsonWireShapeUnchanged pins AC7/#311: the fallback flags
 // are unexported implementation details and must never surface in the JSON
 // wire shape (the persister and /_gateway/quota marshal Snapshots).

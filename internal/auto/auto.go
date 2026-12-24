@@ -3528,6 +3528,9 @@ func (c *Controller) statuslessFailureBound(resp *http.Response, b backend.Backe
 	if isCodexBackend(b) {
 		codex := quota.ExtractCodex(resp.Header, now)
 		if codex.HasData() {
+			// Extract stamped the wall clock; the overlay compares resets
+			// against AsOf, so it must share the clock codex was resolved on.
+			observed.AsOf = now
 			observed.OverlayCodex(snap, codex)
 			responseWindow = true
 		}
