@@ -434,7 +434,7 @@ func TestPollAll_dynamicPoolSet(t *testing.T) {
 	// Supplier starts empty, then gains "chn" — modelling AddPool after startup.
 	var names []string
 	p := NewDynamic(func() []string { return names },
-		stubCurrent(map[string]backend.Backend{"chn": b}),
+		func(pool string) (backend.Backend, []backend.Backend, bool) { return b, nil, pool == "chn" },
 		nil, store, srv.Client(), time.Hour, func() time.Time { return fixedNow }, io.Discard)
 	withTestProvider(t, srv.URL, hostURL("/api/monitor/usage/quota/limit"), rawAuth, parseZhipu)
 

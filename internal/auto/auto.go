@@ -62,10 +62,10 @@ const unifiedStatusRejected = "rejected"
 
 // storeSnapshotFreshness bounds how recent a polled quota snapshot must be
 // for it to retire a stale live-429 park (issue #145). The poller refreshes
-// the active member every defaultInterval (2m) and organic proxy traffic
+// each in-use member every defaultInterval (2m) and organic proxy traffic
 // refreshes it continuously, so a member still being served reads fresh well
-// within this 5m bound. A failed-off member the poller no longer tracks (it
-// polls only the active member) freezes its snapshot and crosses this bound
+// within this 5m bound. A failed-off member the poller no longer tracks (see
+// PolledMembers) freezes its snapshot and crosses this bound
 // within a few minutes, falling back to wall-clock park aging — the
 // load-bearing safety guard that keeps stale data from second-guessing a
 // live park. See storeReconcilesParkLocked.
@@ -391,6 +391,18 @@ func (p *Pools) Current(poolName string) (backend.Backend, bool) {
 		return backend.Backend{}, false
 	}
 	return c.CurrentBackend(), true
+}
+
+// PolledMembers returns the members of the named pool the quota poller should
+// read: the sticky member, and the others live workers are assigned to (see
+// Controller.polledMembers). ok is false for an unknown pool.
+func (p *Pools) PolledMembers(poolName string) (sticky backend.Backend, workers []backend.Backend, ok bool) {
+	c, ok := p.controller(poolName)
+	if !ok {
+		return backend.Backend{}, nil, false
+	}
+	sticky, workers = c.polledMembers()
+	return sticky, workers, true
 }
 
 // CurrentForWorker returns the backend already recorded for workerNickname,
@@ -2025,10 +2037,10 @@ type Controller struct {
 	// pollerStale, when set, reports whether this pool's poller liveness
 	// (issue #247) is stale for a member on b's provider: the pool is
 	// poller-tracked and has had no successful poll within the poller's
-	// staleness threshold, or none yet. Keyed by pool, not member — the
-	// poller polls only the pool's current member, so a non-current
+	// staleness threshold, or none yet. Keyed by pool, not member — only
+	// the sticky member's poll drives liveness, so a non-current
 	// worker-assigned member is judged by the pool's freshness rather than
-	// parked on every throttle for never having been polled itself. Gates
+	// parked on a throttle that lands before its own first poll. Gates
 	// the z.ai 429 absorb (issue #249). Wired by Pools alongside
 	// propagatePark; nil for a bare Controller, which keeps the absorb.
 	pollerStale func(b backend.Backend) bool
@@ -2833,6 +2845,52 @@ func (c *Controller) CurrentBackendForWorker(worker string) backend.Backend {
 		}
 	}
 	return c.currentBackendLocked()
+}
+
+// polledMembers returns the members this pool is using, for the quota poller:
+// the sticky member and, above concurrency 1, every other enabled member with
+// a worker affinity inside workerIdleTTL, in effective order. It is a read-only
+// view, like CurrentBackendForWorker: idle affinities are skipped, not pruned.
+//
+// No disabled member is returned. Disabling the sticky member leaves the
+// pointer on it until the next ordinary request, which worker-only traffic
+// never sends, so sticky is then the member reanchorLocked would choose.
+// Reporting none would let the pool's liveness go stale and turn each z.ai
+// throttle on a healthy worker member into a park (issue #249). A pool with no
+// enabled member has the zero Backend as sticky.
+func (c *Controller) polledMembers() (sticky backend.Backend, workers []backend.Backend) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	nick := c.curNick
+	if c.disabled[nick] {
+		if next, ok := c.firstHealthyNickLocked(); ok {
+			nick = next
+		} else {
+			nick, _ = c.soonestNickLocked()
+		}
+	}
+	if !c.disabled[nick] {
+		sticky, _ = c.backendByNickLocked(nick)
+	}
+	if c.workerConcurrency <= 1 {
+		return sticky, nil
+	}
+	now := c.now()
+	assigned := make(map[string]bool)
+	for worker, member := range c.workerAffinity {
+		if now.Sub(c.workerLastSeen[worker]) <= workerIdleTTL {
+			assigned[member] = true
+		}
+	}
+	for _, member := range c.effectiveOrderLocked() {
+		if !assigned[member] || c.disabled[member] || member == sticky.Nick {
+			continue
+		}
+		if b, ok := c.backendByNickLocked(member); ok {
+			workers = append(workers, b)
+		}
+	}
+	return sticky, workers
 }
 
 // currentBackendLocked returns the active sticky backend. Caller holds c.mu.
@@ -3712,7 +3770,7 @@ func (c *Controller) parkAndFailoverEntry(resp *http.Response, nick string, reas
 //
 // Snapshot freshness matters for both paths: a poller-tracked member whose
 // window reset has already passed but whose stored utilization is still
-// frozen at 1.0 (the poller only tracks the active member, so a failed-off
+// frozen at 1.0 (the poller only tracks in-use members, so a failed-off
 // member's entry freezes at its last good reset) must read *not* blocking —
 // otherwise a transient overload 429 on a recovered member is falsely
 // parked. The reset-freshness guard lives in windowBlocks for the no-status
@@ -4156,7 +4214,7 @@ func (c *Controller) exhaustedUntilLocked(nick string) (time.Time, bool) {
 	// the pool in 429 until the 429's reset. Non-destructive: c.exhausted is
 	// left in place, so a later stale snapshot or a fresh 429 (via record429)
 	// re-asserts the park. The freshness gate is the safety guard — an empty
-	// or frozen snapshot (the poller tracks only the active member) keeps the
+	// or frozen snapshot (the poller tracks only in-use members) keeps the
 	// park aging by wall-clock. See storeReconcilesParkLocked.
 	if ok && c.storeReconcilesParkLocked(nick) {
 		ok = false

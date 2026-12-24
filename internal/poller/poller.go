@@ -7,16 +7,22 @@
 // emit those headers, so their store entries would stay permanently empty no
 // matter how much organic traffic flows. Each of those providers instead
 // exposes a proprietary quota-polling endpoint. This package polls that
-// endpoint for the *active* member of each pool on a fixed cadence and
+// endpoint for the members each pool is *using* on a fixed cadence and
 // writes the result into the same store, under the same Backend.QuotaKey()
 // the response-observer uses.
 //
-// The poller is deliberately narrow. It only polls the backend a pool is
-// currently sticky on, so a pool that has failed over to an untracked
-// member stops being polled until it fails back. It issues no synthetic
-// probes against Anthropic, and it never changes behaviour for Anthropic
-// or any other untracked backend — those are simply skipped. A poll
-// failure is logged and dropped; the last good snapshot survives.
+// The poller is deliberately narrow. The members in use are the pool's
+// sticky member plus, at worker concurrency above 1, each enabled member a
+// live worker is assigned to; idle and disabled members are not polled. A
+// worker-assigned member needs its own reading because a z.ai 429 does not
+// say whether it is a throttle or a quota wall: without one, the worker is
+// never failed over (issue #393). Pool liveness follows the sticky member's
+// poll alone, so one member's outcome never speaks for the pool.
+//
+// It issues no synthetic probes against Anthropic, and it never changes
+// behaviour for Anthropic or any other untracked backend — those are simply
+// skipped, without affecting the pool's other members. A poll failure is
+// logged and dropped; the last good snapshot survives.
 package poller
 
 import (
@@ -43,7 +49,7 @@ import (
 )
 
 // defaultInterval is how often the poller refreshes each tracked pool's
-// active backend. Two minutes is frequent enough to keep failover
+// in-use members. Two minutes is frequent enough to keep failover
 // decisions current without hammering a provider's dashboard API.
 const defaultInterval = 2 * time.Minute
 
@@ -76,6 +82,14 @@ const maxBodyBytes = 1 << 20 // 1 MiB
 // import package auto (which would create a cycle through backend/quota).
 type CurrentFunc func(poolName string) (backend.Backend, bool)
 
+// MembersFunc reports the members of a pool to poll: the sticky member, whose
+// poll drives the pool's liveness, and the other members live workers are
+// assigned to. sticky is the zero Backend when the pool has no enabled member;
+// workers never repeats sticky or itself. ok is false for an unknown pool. It
+// matches auto.Pools.PolledMembers and is a function for the same reason as
+// CurrentFunc.
+type MembersFunc func(poolName string) (sticky backend.Backend, workers []backend.Backend, ok bool)
+
 // MarkLocalSnapshotFunc is the poller's "I just filed a snapshot for
 // this pool/nick" callback. The poller takes a function so it does not
 // import package auto; the caller (cmd/agent-quota-gateway) wires it to
@@ -89,7 +103,7 @@ type Poller struct {
 	// pool created at runtime (auto.Pools.AddPool) is polled without a restart
 	// (issue #202). New wraps a fixed slice; NewDynamic takes the accessor.
 	poolNames func() []string
-	current   CurrentFunc
+	members   MembersFunc
 	markLocal MarkLocalSnapshotFunc
 	store     *quota.Store
 	client    *http.Client
@@ -104,8 +118,8 @@ type Poller struct {
 	// the map; the absence is itself meaningful — a tracked pool whose
 	// first tick has not yet fired reads "never polled", and a tracked
 	// pool currently sticky on an untracked member reads "stale" the
-	// same way as one whose polls are failing (pollAll `continue`s
-	// past those pools without updating state).
+	// same way as one whose polls are failing (pollAll records nothing
+	// for those pools, even when it polls a worker-assigned member).
 	stateMu sync.Mutex
 	state   map[string]*poolState
 }
@@ -124,21 +138,26 @@ type poolState struct {
 // New builds a Poller over a fixed set of pool names. Production wants the
 // pool set resolved dynamically (see NewDynamic); New is retained for tests and
 // any caller whose pool set never changes. current resolves a pool's active
-// backend; store is where snapshots are filed; markLocal is called after every
+// backend, the only member New polls; store is where snapshots are filed; markLocal is called after every
 // successful poll so the originating pool's controller can stop suppressing the
 // cross-pool snapshot for that nick (issue #111). markLocal may be nil for
 // tests that do not care about the per-pool-snapshot signal. client defaults to
 // a 10s-timeout client, interval to 2 minutes, now to time.Now, and logOut to
 // os.Stderr when their zero value is passed.
 func New(poolNames []string, current CurrentFunc, markLocal MarkLocalSnapshotFunc, store *quota.Store, client *http.Client, interval time.Duration, now func() time.Time, logOut io.Writer) *Poller {
-	return NewDynamic(func() []string { return poolNames }, current, markLocal, store, client, interval, now, logOut)
+	members := func(poolName string) (backend.Backend, []backend.Backend, bool) {
+		b, ok := current(poolName)
+		return b, nil, ok
+	}
+	return NewDynamic(func() []string { return poolNames }, members, markLocal, store, client, interval, now, logOut)
 }
 
 // NewDynamic is New with the pool set resolved fresh on every tick from
 // poolNames instead of frozen at construction, so a pool created at runtime
 // (auto.Pools.AddPool) is polled on the next tick without a restart (issue
-// #202). All other arguments behave as in New.
-func NewDynamic(poolNames func() []string, current CurrentFunc, markLocal MarkLocalSnapshotFunc, store *quota.Store, client *http.Client, interval time.Duration, now func() time.Time, logOut io.Writer) *Poller {
+// #202), and with members supplying every in-use member rather than the sticky
+// one alone (issue #393). All other arguments behave as in New.
+func NewDynamic(poolNames func() []string, members MembersFunc, markLocal MarkLocalSnapshotFunc, store *quota.Store, client *http.Client, interval time.Duration, now func() time.Time, logOut io.Writer) *Poller {
 	if client == nil {
 		client = &http.Client{Timeout: defaultTimeout}
 	}
@@ -153,7 +172,7 @@ func NewDynamic(poolNames func() []string, current CurrentFunc, markLocal MarkLo
 	}
 	return &Poller{
 		poolNames: poolNames,
-		current:   current,
+		members:   members,
 		markLocal: markLocal,
 		store:     store,
 		client:    client,
@@ -183,45 +202,63 @@ func (p *Poller) Run(ctx context.Context) {
 	}
 }
 
-// pollAll polls the active backend of every pool that is currently sticky
-// on a backend a provider recognises. Unknown pools and untracked
-// backends are skipped; each poll is independent, so one failure never
-// blocks the rest.
+// pollAll polls every in-use member (see MembersFunc) a provider recognises,
+// each once per pool. Unknown pools and untracked backends are skipped; each
+// poll is independent, so one failure never blocks the rest.
 //
-// Per-pool liveness observation (issue #247) is recorded alongside every
-// attempt — success zeroes the consecutive-failure count and clears the
+// Per-pool liveness observation (issue #247) is recorded for the sticky
+// member's attempt only: the z.ai 429 absorb gate (issue #249) reads it as
+// the pool's verdict, which a worker-assigned member's poll must not refresh
+// or fail (issue #393) — success zeroes the consecutive-failure count and clears the
 // last error; failure increments and stamps the error/time. A pool that
 // has never been polled is absent from the state map; the absence is
 // itself a signal (a never-polled tracked pool, or a tracked pool
 // currently sticky on an untracked member, both read "no lastSuccess").
 func (p *Poller) pollAll(ctx context.Context) {
 	for _, name := range p.poolNames() {
-		b, ok := p.current(name)
+		sticky, workers, ok := p.members(name)
 		if !ok {
 			continue
 		}
-		prov, ok := providerFor(b.BaseURL)
-		if !ok {
-			continue // untracked backend (e.g. Anthropic); leave it to the header observer
+		if tracked, err := p.pollMember(ctx, name, sticky); tracked {
+			if err != nil {
+				p.recordFailure(name, err)
+			} else {
+				p.recordSuccess(name)
+			}
 		}
-		snap, err := p.pollOne(ctx, prov, b)
-		if err != nil {
-			fmt.Fprintf(p.logOut, "poller[%s]: %s poll failed: %v\n", name, prov.name, err)
-			p.recordFailure(name, err)
-			continue
+		for _, b := range workers {
+			// The outcome is already filed and logged; it is not the pool's.
+			_, _ = p.pollMember(ctx, name, b)
 		}
-		// Merge, not Put: a poll response may omit a window (e.g. z.ai with
-		// no TIME_LIMIT, or NextResetTime 0), so a partial snapshot must not
-		// blank the previously-cached reset for the absent window (issue #163).
-		p.store.Merge(b.QuotaKey(), snap)
-		// Mirror the observer path: a successful poll is the first local
-		// evidence this pool has traffic-shaped state for the nick, so
-		// un-suppress the cross-pool snapshot for it (issue #111).
-		if p.markLocal != nil {
-			p.markLocal(name, b.Nick)
-		}
-		p.recordSuccess(name)
 	}
+}
+
+// pollMember polls one member and files its snapshot. tracked is false, with
+// nothing done, for a backend no provider recognises (e.g. Anthropic, left to
+// the header observer). A failure is logged and returned, and leaves the prior
+// snapshot in place.
+func (p *Poller) pollMember(ctx context.Context, pool string, b backend.Backend) (tracked bool, err error) {
+	prov, ok := providerFor(b.BaseURL)
+	if !ok {
+		return false, nil
+	}
+	snap, err := p.pollOne(ctx, prov, b)
+	if err != nil {
+		fmt.Fprintf(p.logOut, "poller[%s]: %s %s poll failed: %v\n", pool, b.Nick, prov.name, err)
+		return true, err
+	}
+	// Merge, not Put: a poll response may omit a window (e.g. z.ai with
+	// no TIME_LIMIT, or NextResetTime 0), so a partial snapshot must not
+	// blank the previously-cached reset for the absent window (issue #163).
+	p.store.Merge(b.QuotaKey(), snap)
+	// Mirror the observer path: a successful poll is the first local
+	// evidence this pool has traffic-shaped state for the nick, so
+	// un-suppress the cross-pool snapshot for it (issue #111).
+	if p.markLocal != nil {
+		p.markLocal(pool, b.Nick)
+	}
+	return true, nil
 }
 
 // PollAllForTest exposes the package-private pollAll loop so handler-level

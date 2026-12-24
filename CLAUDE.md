@@ -159,7 +159,8 @@ live toggle is `aqg.json`'s `debug.log_requests` via `POST /_gateway/debug`
   latest-snapshot-per-key `Store` (no history).
 - `internal/poller/` — background poller for providers that emit no
   rate-limit headers (Z.ai/ZhipuAI, MiniMaxi, Volcengine Ark); polls only
-  the active member of each pool, writes into the same store.
+  each pool's sticky member and the members live workers are assigned to,
+  writes into the same store.
 - `internal/config/`, `internal/configfile/` — env loading/validation and
   JSON file loading + precedence.
 - `internal/persist/` — single debounced atomic state file (0600,

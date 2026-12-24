@@ -124,11 +124,11 @@ window, a stale assignment is checked against the current window and
 reassigned on that worker's next request. At concurrency `1`, any saved worker
 assignments and cursor are discarded on load and reconcile. Without
 `/_aqg/w/<worker-nickname>`, requests keep the existing global-sticky
-behavior. The quota poller still tracks the global sticky member; a worker
-assigned to another poller-tracked member may not get a
-proactive quota refresh, so that worker's failover may wait for an upstream
-rejection. In shared mode, the existing listener and network ACL remain the
-trust boundary: callers must not treat the worker nickname as authentication.
+behavior. At concurrency above `1`, the quota poller also reads every enabled
+member a live worker is assigned to, so once a poll has seen that member at its
+quota wall, the worker fails over after the next upstream rejection. In shared
+mode, the existing listener and network ACL remain the trust boundary: callers
+must not treat the worker nickname as authentication.
 
 A **member name (nick) is the global identity for a physical account.** The
 gateway keys quota state by `QuotaKey()` (see `internal/backend`), and
@@ -1924,10 +1924,17 @@ consumer cannot tell a polled snapshot from a header-derived one.
 
 How it behaves:
 
-- **Active member only.** Every 2 minutes the poller asks each pool for its
-  current sticky member and polls only that backend. A pool that has failed
-  over to an untracked member (e.g. Anthropic) is not polled until it fails
-  back, so polling naturally tracks where traffic is going.
+- **In-use members only.** Every 2 minutes the poller reads each pool's sticky
+  member and, at concurrency above `1`, every other enabled member with a
+  worker assignment less than an hour idle, each once per pool. Idle and
+  disabled members are not polled; while the sticky pointer rests on a disabled
+  member, the member it would move to next is polled in its place. An untracked
+  member (e.g. Anthropic) is skipped without affecting the pool's others, so
+  polling naturally tracks where traffic is going.
+- **Liveness follows the sticky member.** The pool's `poller` block and the
+  z.ai throttle absorb depend on the sticky member's poll alone. Another
+  member's poll updates only that member's snapshot; its failure is logged with
+  the member nick.
 - **Detection by base URL.** A backend is polled when its base URL contains
   `api.z.ai`, `open.bigmodel.cn`, `minimaxi.com`, or `volces.com`. Anything
   else (Anthropic, other vendors) is left to the header path.
@@ -1973,17 +1980,18 @@ hello; see [Security model](#security-model).
 A poller-tracked backend that hits a transient-overload 429 (z.ai /
 MiniMaxi / Ark servers are frequently overloaded, not actually quota-exhausted)
 gets parked for the conservative 5h fallback because the 429 carries no
-reset header. The poller's active-only tracking means a parked member's
-store entry is stale — it does not reflect the upstream's recovery. Without
-operator action (`POST /_gateway/clear`), the member would stay parked for
-the full 5h.
+reset header. The poller reads only in-use members, so once traffic moves off
+a parked member its store entry is stale — it does not reflect the upstream's
+recovery. Without operator action (`POST /_gateway/clear`), the member would
+stay parked for the full 5h.
 
 Two complementary mechanisms shorten that wait, split by whether the parked
 member's store entry is **fresh** or **stale**:
 
 **Store-driven reconciliation (fresh entry).** When the parked member is
 still being polled — the sole selectable member of its pool, or otherwise
-still the sticky one the poller refreshes — its store entry stays current.
+still the sticky one or one a live worker is recorded on — its store entry
+stays current.
 The gateway reconciles the live `429` park against that entry at read time
 (in the single live-park ∪ store union both routing and the pool UI consult):
 once a **fresh** snapshot (`as_of` within ~5 minutes) shows no blocking
