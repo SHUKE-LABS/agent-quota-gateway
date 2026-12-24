@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -773,6 +774,7 @@ func (p *Pools) SetMemberDisabled(poolName, nick string, off bool) (int, error) 
 // AddMember adds a runtime member to a pool. Credential and baseURL are optional
 // for a *known* subscription: when omitted, they are resolved by scanning the
 // other pools for the same nick (credential and base_url resolve independently).
+// A baseURL the nick is not declared with needs the credential too (issue #412).
 // An explicitly ordered target requires placement (must include nick), reusing
 // the move path's validation; sorted-default targets must carry none. A base_url
 // that stays unresolved after the cross-pool scan and the unanimous in-pool
@@ -807,40 +809,9 @@ func (p *Pools) addMemberLocked(name, normalized, credential, baseURL string, pl
 		return http.StatusNotFound, fmt.Errorf("pool not found")
 	}
 
-	// Resolve omitted credential/base_url from the other pools of the current
-	// registry (lock-free; reg is immutable). Credential and base_url resolve
-	// independently.
-	resolvedCred := credential
-	resolvedURL := baseURL
-	if credential == "" || baseURL == "" {
-		creds, baseURLs := crossPoolResolve(p.reg, name, normalized)
-		if credential == "" {
-			switch len(creds) {
-			case 1:
-				resolvedCred = creds[0]
-			case 0:
-				// (0 credentials, 0 URLs): the registry holds no declaration
-				// for nick at all. Distinct from the ambiguity errors below,
-				// which are real conflicts that need an explicit operator
-				// choice. Build validation rejects empty credentials today, so
-				// len(creds)==0 implies len(baseURLs)==0 — the AND-ed gate
-				// documents that contract and protects the no-declaration
-				// helper from a future (0 creds, 1+ URLs) shape.
-				if len(baseURLs) == 0 {
-					return http.StatusBadRequest, nickNotResolvableError(normalized, p.reg)
-				}
-				return http.StatusBadRequest, fmt.Errorf("credential is required: nick %s is not a known subscription in any other pool", normalized)
-			default:
-				return http.StatusBadRequest, fmt.Errorf("credential for nick %s is ambiguous across pools; specify it explicitly", normalized)
-			}
-		}
-		if baseURL == "" && len(baseURLs) > 1 {
-			return http.StatusBadRequest, fmt.Errorf("base_url for nick %s is ambiguous across pools; specify it explicitly", normalized)
-		}
-		if baseURL == "" && len(baseURLs) == 1 {
-			resolvedURL = baseURLs[0]
-		}
-		// len(baseURLs)==0 leaves resolvedURL empty → pool default below.
+	resolvedCred, resolvedURL, err := resolveKnownNick(p.reg, name, normalized, credential, baseURL)
+	if err != nil {
+		return http.StatusBadRequest, err
 	}
 
 	c.mu.Lock()
@@ -1269,28 +1240,9 @@ func (p *Pools) CreatePoolWithMember(name, mode, nick, credential, baseURL strin
 		return http.StatusConflict, err
 	}
 	if member != "" {
-		resolvedCred, resolvedURL := credential, baseURL
-		if credential == "" || baseURL == "" {
-			creds, baseURLs := crossPoolResolve(p.reg, normalized, member)
-			if credential == "" {
-				switch len(creds) {
-				case 1:
-					resolvedCred = creds[0]
-				case 0:
-					if len(baseURLs) == 0 {
-						return http.StatusBadRequest, nickNotResolvableError(member, p.reg)
-					}
-					return http.StatusBadRequest, fmt.Errorf("credential is required: nick %s is not a known subscription in any other pool", member)
-				default:
-					return http.StatusBadRequest, fmt.Errorf("credential for nick %s is ambiguous across pools; specify it explicitly", member)
-				}
-			}
-			if baseURL == "" && len(baseURLs) > 1 {
-				return http.StatusBadRequest, fmt.Errorf("base_url for nick %s is ambiguous across pools; specify it explicitly", member)
-			}
-			if baseURL == "" && len(baseURLs) == 1 {
-				resolvedURL = baseURLs[0]
-			}
+		resolvedCred, resolvedURL, err := resolveKnownNick(p.reg, normalized, member, credential, baseURL)
+		if err != nil {
+			return http.StatusBadRequest, err
 		}
 		// A newly created pool has no members to borrow a URL from; the
 		// gateway default upstream is the fallback (issue #302), symmetric
@@ -1606,6 +1558,57 @@ func crossPoolResolve(reg *backend.Registry, skipPool, nick string) (creds, base
 		}
 	}
 	return creds, baseURLs
+}
+
+// resolveKnownNick fills an omitted credential / base_url for nick from the
+// pools of reg other than skipPool, for the add-member and create-pool paths.
+// Lock-free: reg is immutable. Every error is a credential-free 400.
+//
+// A stored credential is reused only for a base_url that nick is already
+// declared with (issue #412). Any other URL, a typo included, would send the
+// credential to an upstream the operator never paired it with, so the request
+// must then carry the credential itself. The comparison is exact, and the error
+// echoes no URL because one can carry userinfo.
+//
+// An empty url with a nil error means nothing declares nick: the caller picks
+// the pool or gateway default.
+func resolveKnownNick(reg *backend.Registry, skipPool, nick, credential, baseURL string) (cred, url string, err error) {
+	if credential != "" && baseURL != "" {
+		return credential, baseURL, nil
+	}
+	creds, baseURLs := crossPoolResolve(reg, skipPool, nick)
+	if credential == "" {
+		switch len(creds) {
+		case 1:
+			credential = creds[0]
+		case 0:
+			// (0 credentials, 0 URLs): the registry holds no declaration
+			// for nick at all. Distinct from the ambiguity errors below,
+			// which are real conflicts that need an explicit operator
+			// choice. Build validation rejects empty credentials today, so
+			// len(creds)==0 implies len(baseURLs)==0 — the AND-ed gate
+			// documents that contract and protects the no-declaration
+			// helper from a future (0 creds, 1+ URLs) shape.
+			if len(baseURLs) == 0 {
+				return "", "", nickNotResolvableError(nick, reg)
+			}
+			return "", "", fmt.Errorf("credential is required: nick %s is not a known subscription in any other pool", nick)
+		default:
+			return "", "", fmt.Errorf("credential for nick %s is ambiguous across pools; specify it explicitly", nick)
+		}
+		if baseURL != "" && !slices.Contains(baseURLs, baseURL) {
+			return "", "", fmt.Errorf("credential is required: base_url differs from the one declared for nick %s", nick)
+		}
+	}
+	if baseURL == "" {
+		if len(baseURLs) > 1 {
+			return "", "", fmt.Errorf("base_url for nick %s is ambiguous across pools; specify it explicitly", nick)
+		}
+		if len(baseURLs) == 1 {
+			baseURL = baseURLs[0]
+		}
+	}
+	return credential, baseURL, nil
 }
 
 // nickNotResolvableError builds the credential-required 400 body for the

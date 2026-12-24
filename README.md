@@ -1001,7 +1001,7 @@ restarting is the wrong tool.
 | `GET /_gateway/quota?backend=<pool>[&worker=<worker>]` | Read the selected member's quota snapshot. A valid worker returns only an already-recorded affinity at concurrency above one; an unknown or invalid worker, a concurrency-one pool, or no worker parameter falls back to the sticky member. This view is read-only and never creates an assignment. |
 | `GET /_gateway/debug` | Current request-logging state: `{"log_requests": bool}` (issue #301). |
 | `POST /_gateway/debug` | Hot-toggle request logging on a running gateway; body `{"log_requests": true\|false}` (field required, missing → `400`). Takes effect on the **next request** — no restart, no dropped connections — and flushes to `aqg.json`'s `debug.log_requests` via the same debounced write every mutation uses, so it survives restart. In env-only mode the toggle is in-memory only and the response says so (`X-AQG-Persistence: env_only`). Non-GET/POST returns `405`. The dump itself is the stderr request dump described under `AQG_DEBUG_LOG_REQUESTS`: credentials redacted, bodies truncated. |
-| `POST /_gateway/pool` | Create a pool at runtime; body `{"name": "...", "mode": "plain"}` (`name` required; `mode` is optional, and legacy `"plain"` remains accepted as an alias for the single pool model). Unsupported mode values return `400`. A runtime pool has no pool-level `base_url`; each member resolves its own via `AddMember`'s fallback chain. To atomically create the first member, include optional `nick`, `credential`, and `base_url`; validation failure creates neither resource. Returns `201` with `{"pool": "<name>"}`. The pool starts empty; a name that collides with an env-defined or existing runtime pool returns `409`. Persisted and re-instantiated on restart. |
+| `POST /_gateway/pool` | Create a pool at runtime; body `{"name": "...", "mode": "plain"}` (`name` required; `mode` is optional, and legacy `"plain"` remains accepted as an alias for the single pool model). Unsupported mode values return `400`. A runtime pool has no pool-level `base_url`; each member resolves its own via `AddMember`'s fallback chain. To atomically create the first member, include optional `nick`, `credential`, and `base_url`; validation failure creates neither resource. A nick known in another pool may omit `credential` under the same rule as adding a member: a `base_url` the nick is not declared with needs the credential (`400` otherwise). Returns `201` with `{"pool": "<name>"}`. The pool starts empty; a name that collides with an env-defined or existing runtime pool returns `409`. Persisted and re-instantiated on restart. |
 | `DELETE /_gateway/pool/{name}` | Remove a pool. The pool must be **empty** — drain members first via `DELETE .../member/{nick}`; a pool that still has members returns `409` (no cascade, so no persisted credential is silently discarded). Returns `200` `{"status": "ok"}`; an unknown pool returns `404`. Deleting the last pool is allowed (routing then fails closed with `403` unknown selector). Persisted: a deleted pool does not reappear on restart. |
 | `POST /_gateway/pool/{name}/rename` | Rename a pool in place; body `{"name": "<new>"}` (required, normalized server-side). Carries the pool's members, disabled flags, and declared priority over to the new key. Sticky pointer, exhausted marks, and local-snapshot observations follow member nicks; worker affinities and their first-use cursor follow the controller and persist under the renamed pool key. Returns `200` `{"pool": "<new>"}`. Empty / identical-after-normalize new name → `400`; unknown old pool → `404`; new name collides with a different existing pool → `409`. Persisted: the next config-roundtrip restart restores the rename under the new key. **Caveat for env-only mode** (`AQG_CONFIG` unset, no `aqg.json`): the config writer is a no-op, so the rename is runtime-only and reverts to the env-declared name on restart — same constraint `AddPool`/`AddMember` already carry. |
 | `POST /_gateway/pool/{name}/priority` | Set the declared member order; body is a JSON array of nicks, highest ranked first. Partial lists append unlisted members in sorted order. Posting `[]` clears the declaration and restores sorted nick order. |
@@ -1010,7 +1010,7 @@ restarting is the wrong tool.
 | `POST /_gateway/pool/{name}/member/{nick}/disable` | Take a member (static or runtime-added) out of selection and failover |
 | `POST /_gateway/pool/{name}/member/{nick}/enable` | Return a disabled member (static or runtime-added) to rotation |
 | `POST /_gateway/pool/{name}/member/{nick}/reprobe` | Re-query upstream quota for one member now, merge the fresh snapshot, and reconcile its park; see [Re-probing a member](#re-probing-a-member). Non-POST → `405`. |
-| `POST /_gateway/pool/{name}/member/{nick}` | Add a runtime member; body `{"credential": "...", "base_url": "...", "placement": [...]}`. `credential` and `base_url` are each optional when the nick is already a known subscription in another pool (resolved independently; ambiguous → `400`). `placement` is a JSON array of nicks (highest ranked first, must include the added nick) and is **required** when the target has an explicit order and no existing slot for that nick; rejected (`400`) for targets using the sorted default. Persisted with its credential. Add `"upsert": true` to request the CLI-safe atomic add/replace contract: credential is required; an identical existing credential is a no-op, a different credential may replace only an unshared nick, and the existing base URL, priority, and disabled declaration are retained. Without `upsert`, an existing nick remains a `409`. |
+| `POST /_gateway/pool/{name}/member/{nick}` | Add a runtime member; body `{"credential": "...", "base_url": "...", "placement": [...]}`. `credential` and `base_url` are each optional when the nick is already a known subscription in another pool (resolved independently; ambiguous → `400`). Without `credential`, a given `base_url` must equal one the nick is already declared with, else `400`. `placement` is a JSON array of nicks (highest ranked first, must include the added nick) and is **required** when the target has an explicit order and no existing slot for that nick; rejected (`400`) for targets using the sorted default. Persisted with its credential. Add `"upsert": true` to request the CLI-safe atomic add/replace contract: credential is required; an identical existing credential is a no-op, a different credential may replace only an unshared nick, and the existing base URL, priority, and disabled declaration are retained. Without `upsert`, an existing nick remains a `409`. |
 | `POST /_gateway/pool/{name}/member/{nick}/move` | Move a subscription to another pool; body `{"to": "<pool>", "placement": [...], "force": false}`. |
 | `DELETE /_gateway/pool/{name}/member/{nick}` | Remove a member (static or runtime-added) from selection |
 
@@ -1052,11 +1052,12 @@ agent-quota-gateway member rm byok zai
 Commands target `LISTEN_ADDR` (or `127.0.0.1:8080` when it is unset); use
 `--gateway http://host:port` to select another running gateway. `pool ls` is
 credential-free, including its JSON form. `member add` always sends the
-credential through stdin and uses the atomic `upsert` contract: repeating the
-same credential is a no-op, while rotation is accepted only for a nick that is
-not shared by another pool. Rotation releases a credential-rejection park left
-by the old credential and keeps quota parks, so a repaired member can serve
-again at once. Existing base URL, priority, and disabled state are preserved; a
+credential through stdin, also for a nick another pool already holds, so the
+API's rule for omitting `credential` never applies to it. It uses the atomic
+`upsert` contract: repeating the same credential is a no-op, while rotation is
+accepted only for a nick that is not shared by another pool. Rotation releases a
+credential-rejection park left by the old credential and keeps quota parks, so a
+repaired member can serve again at once. Existing base URL, priority, and disabled state are preserved; a
 supplied `--base-url` is used only for a new nick. For a new nick
 in an explicitly ordered pool, the CLI reads the redacted effective priority
 order and appends the nick at the end. A missing member removal is a successful
@@ -1146,6 +1147,11 @@ adds a runtime member. The JSON body is `{"credential": "...", "base_url": "..."
   nick↔credential bijection guarantees the same nick carries the same credential
   everywhere, so cross-pool resolution is unambiguous; supplying a *different*
   credential for a nick that already exists elsewhere is rejected with `400`.
+  A stored credential is reused only for an upstream the nick is already declared
+  with: when the request omits `credential` and gives a `base_url`, that URL must
+  exactly equal the nick's `base_url` in another pool (any one of them, if they
+  differ). Otherwise the answer is `400` and the request must carry the
+  credential, so a mistyped URL cannot receive it.
 - `base_url` — optional with the same fallback chain as before: omitting it falls
   back to the other-pool resolution (same logic), then to the existing members'
   URL **only when every existing member already agrees on one effective
@@ -1166,6 +1172,7 @@ credential* (mode `0600`) and re-read at startup. Status codes: `200` on
 success; `400` on a missing or empty nick, invalid JSON body, missing credential
 (nick not in any other pool), a credential conflicting with the nick's existing
 credential (bijection), invalid `base_url`, ambiguous `base_url` across pools,
+a `base_url` the nick is not declared with when `credential` is omitted,
 missing `placement` for an explicitly ordered target with no existing slot, unknown nick in
 `placement`, `placement` not containing the added nick, duplicate nick in
 `placement`, or `placement` supplied for a sorted-default target; `404` on an
