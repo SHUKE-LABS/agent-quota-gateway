@@ -1757,7 +1757,7 @@
     return postJSON('/_gateway/pool/' + encodeURIComponent(pool) + '/member/' + encodeURIComponent(nick) + '/reprobe', null)
       .then(function (r) {
         if (r && r.ok && r.body && r.body.healthy === false) {
-          showBanner('Re-probe: upstream still reports "' + nick + '" exhausted; it stays out of rotation');
+          showBanner('Re-probe: "' + nick + '" stays out of rotation: its quota is still exhausted or its key was rejected');
         }
         return refreshAfter(r, 'Re-probe failed');
       });

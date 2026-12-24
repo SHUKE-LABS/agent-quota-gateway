@@ -365,8 +365,8 @@ func TestCredentialProbe_usesStatusOnlyClassDispatch(t *testing.T) {
 
 	t.Run("poller provider", func(t *testing.T) {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/monitor/usage/quota/limit" {
-				t.Errorf("path=%q, want quota endpoint", r.URL.Path)
+			if r.URL.Path != "/v1/messages" {
+				t.Errorf("path=%q, want the Messages call, not the quota endpoint", r.URL.Path)
 			}
 			w.WriteHeader(http.StatusUnauthorized)
 		}))

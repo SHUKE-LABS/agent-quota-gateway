@@ -1715,7 +1715,12 @@ func (p *Pools) propagateCredentialParkAuthClear(originPool, nick string) {
 // every sibling pool holding it (issue #254 AC5/AC12), returning the sibling
 // pool names actually released. Same one-lock-at-a-time discipline as
 // propagateCredentialPark.
-func (p *Pools) propagateCredentialParkClear(originPool, nick string) []string {
+//
+// keepAuth leaves a sibling's auth-rejection park in place. A sibling can hold
+// one while the origin holds a quota park for the same nick (the later reset
+// wins when parks are copied), so a release justified only by quota evidence
+// must not reach it (issue #406).
+func (p *Pools) propagateCredentialParkClear(originPool, nick string, keepAuth bool) []string {
 	reg := p.CurrentRegistry()
 	var released []string
 	for _, name := range reg.PoolNames() {
@@ -1730,7 +1735,7 @@ func (p *Pools) propagateCredentialParkClear(originPool, nick string) []string {
 			continue
 		}
 		c.mu.Lock()
-		if entry, had := c.credentialPark[nick]; had {
+		if entry, had := c.credentialPark[nick]; had && !(keepAuth && entry.authRejected) {
 			delete(c.credentialPark, nick)
 			// Also drop this sibling's own c.exhausted entry, but only when
 			// it is the exact mirror record429WithSource wrote alongside
@@ -1760,8 +1765,8 @@ func (p *Pools) wireCredentialParkPropagation(c *Controller) {
 	c.propagatePark = func(nick string, entry credentialParkEntry) {
 		p.propagateCredentialPark(c.name(), nick, entry)
 	}
-	c.propagateParkClear = func(nick string) []string {
-		return p.propagateCredentialParkClear(c.name(), nick)
+	c.propagateParkClear = func(nick string, keepAuth bool) []string {
+		return p.propagateCredentialParkClear(c.name(), nick, keepAuth)
 	}
 	c.propagateAuthParkClear = func(nick string) {
 		p.propagateCredentialParkAuthClear(c.name(), nick)
@@ -1845,7 +1850,8 @@ func (p *Pools) credentialVerdict(ctx context.Context, b backend.Backend) Creden
 // reset is the wall-clock time the park ages out. windowFact distinguishes
 // the two store-unrepresentable subclasses the map holds, because they
 // disagree on which retirement paths besides wall-clock aging, an explicit
-// clear, and a successful recovery probe may drop the entry early:
+// clear, and a recovery probe that proved the credential may drop the entry
+// early:
 //
 //   - authRejected == true: a 401/403 credential rejection. This is a fact
 //     about the credential itself, not a quota window — a fresh, healthy
@@ -2062,8 +2068,10 @@ type Controller struct {
 	// park in every sibling pool holding it (issue #254 AC5/AC12), returning
 	// the sibling pool names actually released so the operator-facing
 	// response can name them. Wired alongside propagatePark; nil for a bare
-	// Controller. Always called with c.mu NOT held.
-	propagateParkClear func(nick string) []string
+	// Controller. keepAuth spares siblings' auth-rejection parks: false for an
+	// operator clear or an answer that proved the credential, true for quota
+	// evidence alone. Always called with c.mu NOT held.
+	propagateParkClear func(nick string, keepAuth bool) []string
 
 	// propagateAuthParkClear releases only mirrored 401/403 credential parks.
 	// Request-path recovery uses this narrower callback so an independent quota
@@ -2780,7 +2788,7 @@ func (c *Controller) ClearExhausted() (cleared []string, releasedElsewhere map[s
 
 	if c.propagateParkClear != nil {
 		for _, nick := range propagate {
-			if released := c.propagateParkClear(nick); len(released) > 0 {
+			if released := c.propagateParkClear(nick, false); len(released) > 0 {
 				if releasedElsewhere == nil {
 					releasedElsewhere = make(map[string][]string)
 				}
@@ -2816,7 +2824,7 @@ func (c *Controller) ClearExhaustedNick(nick string) (cleared bool, releasedElse
 	c.mu.Unlock()
 
 	if inCredentialPark && c.propagateParkClear != nil {
-		releasedElsewhere = c.propagateParkClear(nick)
+		releasedElsewhere = c.propagateParkClear(nick, false)
 	}
 	return true, releasedElsewhere
 }
@@ -2835,6 +2843,33 @@ func (c *Controller) releaseAuthRejectedParkLocked(nick string) bool {
 		delete(c.exhausted, nick)
 	}
 	return true
+}
+
+// releaseHealthyQuotaLocked drops nick's recorded parks after a healthy quota
+// answer. When that answer did not prove the member's credential (keepAuth, see
+// poller.QuotaVerifiesCredential), a live auth-rejection park and its same-reset
+// exhausted mirror stay: only the quota is known to be fine (issue #406). An
+// exhausted record with a different reset is an independent quota park and goes.
+//
+// free reports that no recorded park holds nick any more. hadCredPark reports
+// that a credentialPark entry existed, so the caller propagates the release to
+// sibling pools, with the same keepAuth, once c.mu is released. Caller holds c.mu.
+func (c *Controller) releaseHealthyQuotaLocked(nick string, keepAuth bool) (free, hadCredPark bool) {
+	entry, hadCredPark := c.credentialPark[nick]
+	reset, hadExhausted := c.exhausted[nick]
+	if keepAuth && hadCredPark && entry.authRejected && c.now().Before(entry.reset) {
+		if hadExhausted && !reset.Equal(entry.reset) {
+			delete(c.exhausted, nick)
+			c.notifyMutate()
+		}
+		return false, true
+	}
+	delete(c.exhausted, nick)
+	delete(c.credentialPark, nick)
+	if hadExhausted || hadCredPark {
+		c.notifyMutate()
+	}
+	return true, hadCredPark
 }
 
 // clearAuthRejectedPark retires nick's auth-rejection park here, then releases
@@ -3307,8 +3342,9 @@ func (c *Controller) reanchorLocked() {
 //     the policy path (issues #304, #314); see codexExhaustion429 for the
 //     bound and retirement rules.
 //   - 401 Unauthorized / 403 Forbidden: the gateway runs the independent
-//     credential probe when one is wired. Only a probe that also returns
-//     401/403 parks the backend and fails over; an accepted or inconclusive
+//     credential probe when one is wired. Only a probe that also rejects the
+//     credential (401/403, or 401 alone for a poller-tracked provider, issue
+//     #406) parks the backend and fails over; an accepted or inconclusive
 //     probe leaves the member serving and returns a credential-free diagnostic
 //     with the original status. A confirmed rejection of a credential the
 //     member no longer uses is answered as inconclusive too (issue #394). A
@@ -4157,26 +4193,26 @@ func (c *Controller) recoverParked(skipActive bool) string {
 		// thrash until the cooldown.
 		c.mu.Lock()
 		recoveredNow := c.now()
+		keepAuth := !poller.QuotaVerifiesCredential(b.BaseURL)
 		var hadCredPark bool
 		if !snapRejects(snap, recoveredNow, poller.LongWindowBlocksExhaustion(b.BaseURL)) {
-			delete(c.exhausted, t.nick)
-			// A live, successful health-check response is decisive evidence
-			// the member works — for either credentialPark subclass, not
-			// just the header-less-429 residue: it proves the credential
-			// itself authenticates, which is exactly what a 401/403 entry
-			// doubts. Clear it too, and propagate the release the same way
-			// an explicit operator clear would (issue #254) — otherwise a
-			// sibling pool's mirrored copy would outlive the very probe that
-			// disproved it, and this pool would report "recovered" while
-			// still refusing the nick via credentialPark (isUnavailableLocked
-			// unions both maps).
-			_, hadCredPark = c.credentialPark[t.nick]
-			delete(c.credentialPark, t.nick)
-			c.notifyMutate()
-			if recovered == "" {
-				recovered = t.nick
+			// A healthy answer disproves a quota park. It disproves a 401/403
+			// park only when the query was made with the member's credential:
+			// true for z.ai and MiniMaxi, false for Ark (issue #406). The
+			// release is propagated under the same rule (issue #254) —
+			// otherwise a sibling pool's mirrored copy would outlive the very
+			// probe that disproved it.
+			var free bool
+			free, hadCredPark = c.releaseHealthyQuotaLocked(t.nick, keepAuth)
+			if free {
+				if recovered == "" {
+					recovered = t.nick
+				}
+				fmt.Fprintf(c.logOut, "auto[%s]: recovery probe for %s returned healthy; unparked\n", c.name(), t.nick)
+			} else {
+				// Not recovered: failoverAfterPark would make it active.
+				fmt.Fprintf(c.logOut, "auto[%s]: recovery probe for %s returned healthy quota; credential-rejection park retained\n", c.name(), t.nick)
 			}
-			fmt.Fprintf(c.logOut, "auto[%s]: recovery probe for %s returned healthy; unparked\n", c.name(), t.nick)
 		} else {
 			fmt.Fprintf(c.logOut, "auto[%s]: recovery probe for %s still exhausted; park retained\n", c.name(), t.nick)
 		}
@@ -4184,7 +4220,7 @@ func (c *Controller) recoverParked(skipActive bool) string {
 		c.mu.Unlock()
 
 		if hadCredPark && c.propagateParkClear != nil {
-			c.propagateParkClear(t.nick)
+			c.propagateParkClear(t.nick, keepAuth)
 		}
 	}
 	return recovered

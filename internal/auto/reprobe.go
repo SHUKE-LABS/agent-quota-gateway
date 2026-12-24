@@ -21,7 +21,8 @@ type ReprobeQuery func(ctx context.Context, b backend.Backend) (quota.Snapshot, 
 
 // ReprobeResult is the outcome of an operator reprobe for one pool member.
 // Snapshot is the store's merged view after the fresh query, which is what
-// routing reads next; Healthy reports that it no longer rejects.
+// routing reads next. Healthy reports that it no longer rejects and that no
+// credential-rejection park still holds the member out (issue #406).
 type ReprobeResult struct {
 	Pool     string
 	Nick     string
@@ -60,7 +61,9 @@ type reprobeCall struct {
 //
 // A healthy result drops this pool's c.exhausted and c.credentialPark entries
 // for the nick and propagates the credential-park release to sibling pools
-// (issue #254), exactly like recoverParked's healthy branch. A still-rejecting
+// (issue #254), exactly like recoverParked's healthy branch. For a provider
+// whose quota query does not use the member credential (Ark), a 401/403 park
+// stays and the result is not healthy (issue #406). A still-rejecting
 // result changes no park: the merged store window, carrying the upstream's
 // own reset, keeps the member exhausted. Reprobe never records a park and
 // never moves the sticky pointer — the member rejoins rotation through the
@@ -168,7 +171,9 @@ func (p *Pools) beginProbeEverywhere(nick, key string) []*Controller {
 // reconcileReprobe marks this pool as having observed nick's snapshot (issue
 // #111) and, when the merged store snapshot no longer rejects, drops nick's
 // live park here and releases a propagated credential park in sibling pools
-// (issue #254). It reports the verdict and the snapshot it was judged on.
+// (issue #254). A credential-rejection park the query could not disprove stays
+// and makes the verdict false; see releaseHealthyQuotaLocked. It reports the
+// verdict and the snapshot it was judged on.
 // Without a store the fresh snapshot alone is judged.
 func (c *Controller) reconcileReprobe(nick string, b backend.Backend, fresh quota.Snapshot) (bool, quota.Snapshot) {
 	c.MarkLocalSnapshot(nick)
@@ -179,23 +184,22 @@ func (c *Controller) reconcileReprobe(nick string, b backend.Backend, fresh quot
 
 	c.mu.Lock()
 	healthy := !snapRejects(merged, c.now(), poller.LongWindowBlocksExhaustion(b.BaseURL))
+	keepAuth := !poller.QuotaVerifiesCredential(b.BaseURL)
 	var hadCredPark bool
 	if healthy {
-		_, hadExhausted := c.exhausted[nick]
-		_, hadCredPark = c.credentialPark[nick]
-		delete(c.exhausted, nick)
-		delete(c.credentialPark, nick)
-		if hadExhausted || hadCredPark {
-			c.notifyMutate()
+		healthy, hadCredPark = c.releaseHealthyQuotaLocked(nick, keepAuth)
+		if healthy {
+			fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s returned healthy; park (if any) cleared\n", c.name(), nick)
+		} else {
+			fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s returned healthy quota; credential-rejection park retained\n", c.name(), nick)
 		}
-		fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s returned healthy; park (if any) cleared\n", c.name(), nick)
 	} else {
 		fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s still rejected; member stays exhausted\n", c.name(), nick)
 	}
 	c.mu.Unlock()
 
 	if hadCredPark && c.propagateParkClear != nil {
-		c.propagateParkClear(nick)
+		c.propagateParkClear(nick, keepAuth)
 	}
 	return healthy, merged
 }

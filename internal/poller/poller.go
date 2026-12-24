@@ -549,6 +549,17 @@ func LongWindowBlocksExhaustion(baseURL string) bool {
 	return true
 }
 
+// QuotaVerifiesCredential reports whether a healthy quota answer for a member on
+// baseURL also proves that the member's own credential authenticates. Volcengine
+// Ark's does not: its quota call is signed with the account-level VOLC_* pair, so
+// it succeeds for a member whose inference key is revoked (issue #406). Unknown
+// providers have no separate quota API; their quota is read from a call made with
+// the member credential.
+func QuotaVerifiesCredential(baseURL string) bool {
+	p, ok := ProviderFor(baseURL)
+	return !ok || p.signsWithMember
+}
+
 // provider describes how to poll one proprietary quota API. The set is a
 // registry: adding support for a new API means appending one entry to
 // providers, with no change to the poll loop.
@@ -564,6 +575,10 @@ type provider struct {
 	// (e.g. X-Date + Authorization for HMAC schemes). Existing simple
 	// providers set one header and return nil.
 	sign func(req *http.Request, credential string) error
+	// signsWithMember reports whether sign uses the member credential. When
+	// false, a successful quota query says nothing about that credential; see
+	// QuotaVerifiesCredential.
+	signsWithMember bool
 	// method is the HTTP method for the quota request; defaults to GET when empty.
 	method string
 	// body is the request body; nil means no body.
@@ -575,18 +590,20 @@ type provider struct {
 // providers is the ordered registry of supported proprietary quota APIs.
 var providers = []provider{
 	{
-		name:     "z.ai/zhipu",
-		matches:  containsAny("api.z.ai", "open.bigmodel.cn"),
-		quotaURL: hostURL("/api/monitor/usage/quota/limit"),
-		sign:     rawAuth,
-		parse:    parseZhipu,
+		name:            "z.ai/zhipu",
+		matches:         containsAny("api.z.ai", "open.bigmodel.cn"),
+		quotaURL:        hostURL("/api/monitor/usage/quota/limit"),
+		sign:            rawAuth,
+		signsWithMember: true,
+		parse:           parseZhipu,
 	},
 	{
-		name:     "minimaxi",
-		matches:  containsAny("minimaxi.com"),
-		quotaURL: fixedURL("https://www.minimaxi.com/v1/token_plan/remains"),
-		sign:     bearerAuth,
-		parse:    parseMinimaxi,
+		name:            "minimaxi",
+		matches:         containsAny("minimaxi.com"),
+		quotaURL:        fixedURL("https://www.minimaxi.com/v1/token_plan/remains"),
+		sign:            bearerAuth,
+		signsWithMember: true,
+		parse:           parseMinimaxi,
 	},
 	{
 		name:     "volcengine-ark",
@@ -631,11 +648,12 @@ func WithTestProviderForTest(t *testing.T, matchFragment string, quotaURL func(s
 	t.Helper()
 	orig := providers
 	providers = append([]provider{{
-		name:     "test",
-		matches:  func(u string) bool { return strings.Contains(u, matchFragment) },
-		quotaURL: quotaURL,
-		sign:     sign,
-		parse:    parse,
+		name:            "test",
+		matches:         func(u string) bool { return strings.Contains(u, matchFragment) },
+		quotaURL:        quotaURL,
+		sign:            sign,
+		signsWithMember: true,
+		parse:           parse,
 	}}, providers...)
 	t.Cleanup(func() { providers = orig })
 }
@@ -682,24 +700,6 @@ func providerRequest(ctx context.Context, b backend.Backend) (*http.Request, pro
 		return nil, provider{}, err
 	}
 	return req, prov, nil
-}
-
-// ProbeStatus performs the same provider-specific request as Probe but only
-// returns the HTTP status. It is used by the request-path credential verifier:
-// any received status other than 401/403 confirms that the credential can
-// reach the server, even when the response has no quota payload.
-func ProbeStatus(ctx context.Context, b backend.Backend, client *http.Client) (int, error) {
-	req, _, err := providerRequest(ctx, b)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyBytes))
-	return resp.StatusCode, nil
 }
 
 // Probe fetches one quota snapshot for backend b via the registered

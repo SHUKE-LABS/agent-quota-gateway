@@ -156,14 +156,23 @@ func reprobeRequest(ctx context.Context, b backend.Backend) (*http.Request, erro
 }
 
 // credentialProbe returns a status-only verifier for request-level auth
-// failures. It shares the operator reprobe's provider/Codex/Messages dispatch
-// and HTTP client policy, but never parses or stores quota data.
+// failures. It shares the operator reprobe's Codex/Messages dispatch and HTTP
+// client policy, but never parses or stores quota data.
+//
+// A poller-tracked member (z.ai, MiniMaxi, Ark) is checked with the Messages
+// call too, never its quota endpoint: z.ai and MiniMaxi answer an invalid key
+// there with 200, and Ark's is signed with an unrelated IAM pair (issue #406).
+// For these members only 401 is a rejection. A 403 may be a healthy account
+// refusing the probe's fixed Claude model name, so it is inconclusive.
 func credentialProbe(client *http.Client) auto.CredentialProbe {
 	return func(parent context.Context, b backend.Backend) auto.CredentialVerdict {
 		ctx, cancel := context.WithTimeout(parent, credentialProbeTimeout)
 		defer cancel()
 		status, err := credentialProbeStatus(ctx, b, client)
 		if err != nil {
+			return auto.CredentialInconclusive
+		}
+		if _, polled := poller.ProviderFor(b.BaseURL); polled && status == http.StatusForbidden {
 			return auto.CredentialInconclusive
 		}
 		if rejectsCredential(status) {
@@ -174,9 +183,6 @@ func credentialProbe(client *http.Client) auto.CredentialProbe {
 }
 
 func credentialProbeStatus(ctx context.Context, b backend.Backend, client *http.Client) (int, error) {
-	if _, ok := poller.ProviderFor(b.BaseURL); ok {
-		return poller.ProbeStatus(ctx, b, client)
-	}
 	req, err := reprobeRequest(ctx, b)
 	if err != nil {
 		return 0, err
@@ -236,7 +242,9 @@ func messagesRequest(ctx context.Context, b backend.Backend) (*http.Request, err
 // the proxy catch-all.
 //
 // 200 carries the merged snapshot's window fields; healthy:false is a
-// successful reprobe that confirmed exhaustion. A failed query is 502 with
+// successful reprobe after which the member still stays out: its quota is
+// exhausted, or a credential-rejection park remains that the quota query could
+// not disprove (Ark, issue #406). A failed query is 502 with
 // the store and parks untouched: "credential rejected" (401/403), "no quota
 // signal" (with the upstream status when it was not 2xx), or "upstream
 // unreachable".
