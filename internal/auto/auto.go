@@ -1048,6 +1048,11 @@ func (p *Pools) RemoveMember(poolName, nick string) (int, error) {
 // resolved base URL match is a silent no-op (slot preserved); a differing one
 // returns 409 unless force is set.
 //
+// Disabled: the flag is operator intent, so a move never resets it (issue
+// #396). A new slot carries the source's flag; an existing same-nick slot keeps
+// its own, also under force, which confirms a different base_url and nothing
+// else.
+//
 // No surprise re-anchor: the target's healthy active member is never force-
 // switched by the move; the new order applies on the next selection event.
 func (p *Pools) MoveMember(fromPool, nick, toPool string, placement []string, force bool) (int, error) {
@@ -1072,9 +1077,11 @@ func (p *Pools) MoveMember(fromPool, nick, toPool string, placement []string, fo
 		return http.StatusNotFound, fmt.Errorf("target pool not found")
 	}
 
-	// Read the source member's resolved credential + base URL.
+	// Read the source member's resolved credential + base URL. The disabled
+	// flag comes from c.disabled: backendByNickLocked does not carry it.
 	src.mu.Lock()
 	srcBackend, srcPresent := src.backendByNickLocked(normalized)
+	disabled := src.disabled[normalized]
 	src.mu.Unlock()
 	if !srcPresent {
 		return http.StatusBadRequest, fmt.Errorf("nick %s not found in source pool", normalized)
@@ -1091,6 +1098,7 @@ func (p *Pools) MoveMember(fromPool, nick, toPool string, placement []string, fo
 			}
 		}
 		// Existing slot: no placement needed (identical → effective no-op on dst).
+		disabled = dst.disabled[normalized]
 	} else {
 		hasDeclaredOrder := len(dst.declaredPriority) > 0
 		if hasDeclaredOrder {
@@ -1110,7 +1118,7 @@ func (p *Pools) MoveMember(fromPool, nick, toPool string, placement []string, fo
 
 	// Commit through the config registry: add/overwrite on the target, then
 	// remove from the source. A single new registry keeps both halves atomic.
-	next, err := p.reg.WithMemberSet(to, normalized, srcBackend.Credential, srcBackend.BaseURL, false)
+	next, err := p.reg.WithMemberSet(to, normalized, srcBackend.Credential, srcBackend.BaseURL, disabled)
 	if err != nil {
 		return http.StatusBadRequest, err
 	}
