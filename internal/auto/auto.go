@@ -2274,9 +2274,12 @@ func NewController(reg *backend.Registry, poolName string, start int, store *quo
 // (the new authoritative registry after a copy-on-write mutation, issue #198).
 // It preserves runtime observations; stale worker targets, including removed
 // members, are rechecked on the worker's next request. Other per-member
-// observations for removed members are pruned. If the active sticky member
-// left the pool, the pointer force-switches to the next healthy member (as on
-// a removal/429); a pool that just gained its first member anchors its pointer.
+// observations for removed members are pruned. A pool that just gained its first
+// member anchors its pointer.
+//
+// If the sticky member left the pool, the pointer moves to the first available
+// member, or to the enabled member that resets soonest when all are parked
+// (issue #414). It stays empty only when no enabled member remains.
 //
 // A sticky member that is now disabled is re-anchored here too (issue #407).
 // Worker traffic above concurrency 1 never moves the pointer, so waiting for an
@@ -2362,9 +2365,9 @@ func (c *Controller) reconcileLocked(reg *backend.Registry) {
 	case c.curNick != "" && !present[c.curNick]:
 		gone := c.curNick
 		c.curNick = ""
-		if next, ok := c.firstHealthyNickLocked(); ok {
-			c.setActiveMemberLocked(next)
-			fmt.Fprintf(c.logOut, "auto[%s]: switched %s -> %s (member %s left the pool)\n", c.name(), gone, next, gone)
+		c.reanchorLocked()
+		if c.curNick != "" {
+			fmt.Fprintf(c.logOut, "auto[%s]: switched %s -> %s (member %s left the pool)\n", c.name(), gone, c.curNick, gone)
 		}
 	case c.curNick == "":
 		// Not only onto a healthy member: a first member can arrive with an
@@ -3386,7 +3389,7 @@ func (c *Controller) persistState() PoolPersistState {
 // It is a no-op when the current member is healthy, and keeps the pointer when
 // every member is disabled. Used at startup after runtime config is restored,
 // when recovery makes a member selectable, and when the current member is
-// disabled.
+// disabled or leaves the pool.
 // Caller holds c.mu.
 func (c *Controller) reanchorLocked() {
 	if len(c.members) == 0 {

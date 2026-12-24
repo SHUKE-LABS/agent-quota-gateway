@@ -1184,8 +1184,10 @@ missing `placement` for an explicitly ordered target with no existing slot, unkn
 unknown pool; `409` when the nick is already a member.
 `DELETE /_gateway/pool/{name}/member/{nick}` removes a member from selection and
 returns `200`; `404` on an unknown pool and `400` on a missing nick or a nick not
-present in the pool. If the removed member was the active one, the pool
-force-switches to the next healthy member. All error bodies are credential-free.
+present in the pool. Removing the active member moves `active` at once to the
+first available member in effective order, or to the enabled member that resets
+soonest when none is available; `active` is empty when no enabled member remains.
+All error bodies are credential-free.
 
 Removal is **permanent and survives restart**: the member is deleted from the
 config file, so a fresh start reading `aqg.json` never sees it (there is no env
@@ -1245,7 +1247,8 @@ rotation. An existing same-nick slot keeps its own flag, whatever the source's
 is; `force: true` replaces only the `base_url`.
 
 The move does **not** force the target off a healthy active member; the new order
-applies on the next selection event. Status codes: `200` on success; `400` on a missing/empty `to`, a
+applies on the next selection event. If the member was active in the source pool,
+the source's `active` moves as it does on a removal. Status codes: `200` on success; `400` on a missing/empty `to`, a
 same-pool move, a missing source member, or an invalid/absent placement; `404`
 on an unknown source or target pool; `409` on an unresolved same-nick conflict.
 All error bodies are credential-free.
