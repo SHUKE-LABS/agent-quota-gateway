@@ -3,13 +3,27 @@ name: Release
 on:
   push:
     branches: [main, master]
+  # Promotion lives in this file because npm's trusted publisher is bound to
+  # its name. It only moves npm `latest`; it never tags, builds or publishes.
+  schedule:
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to promote to npm latest (empty: newest complete version)"
+        required: false
+        type: string
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  # GitHub keeps one pending run per group and cancels the older one. Promotions
+  # get their own group so that they can never displace a queued merge release.
+  group: ${{ github.event_name == 'push' && 'release' || 'promote' }}-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
+  # build, publish and smoke all need this job, so they are skipped with it.
   tag:
+    if: github.event_name == 'push'
     runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
     permissions:
       contents: write
@@ -147,10 +161,12 @@ jobs:
         shell: bash
         env:
           NPM_CONFIG_LOGLEVEL: verbose
+          # Empty until RELEASE_CHANNELS is armed: npm then moves `latest`.
+          NPM_DIST_TAG: ${{ vars.RELEASE_CHANNELS == 'true' && 'beta' || '' }}
         run: |
           set -euo pipefail
           source lib/release.sh
-          release_npm_publish "${RELEASE_TAG#v}" npm-tarballs
+          release_npm_publish "${RELEASE_TAG#v}" npm-tarballs npm "${NPM_DIST_TAG}"
 
   smoke:
     needs: [tag, publish]
@@ -193,3 +209,30 @@ jobs:
           NODE
           npm install -g --prefix "${tmp}" "@shukelabs/agent-quota-gateway@${version}"
           test "$("${tmp}/bin/agent-quota-gateway" --version)" = "${version}"
+
+  promote:
+    # A dispatch works before RELEASE_CHANNELS is armed, so that the npm
+    # dist-tag permission can be proven first.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && vars.RELEASE_CHANNELS == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Upgrade npm for dist-tag over trusted publishing (OIDC)
+        run: npm install -g "npm@^11.21.0"
+      - name: Move npm latest
+        shell: bash
+        env:
+          PROMOTE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          source lib/release.sh
+          release_npm_promote "${PROMOTE_VERSION}"

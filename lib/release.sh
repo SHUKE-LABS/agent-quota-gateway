@@ -789,9 +789,12 @@ release_npm_verify_tarballs() {
 
 
 release_npm_publish() {
-    local version="${1:-}" tarball_dir="${2:-}" publisher="${3:-npm}"
+    # An empty dist_tag leaves the choice to npm, which moves `latest`.
+    local version="${1:-}" tarball_dir="${2:-}" publisher="${3:-npm}" dist_tag="${4:-}"
     local package_key package_name tarball existing_version total completed=0
-    local -a published=()
+    local -a published=() tag_args=()
+
+    [[ -z "${dist_tag}" ]] || tag_args=(--tag "${dist_tag}")
 
     release_validate_version "${version}" || return 1
     [[ -d "${tarball_dir}" ]] || {
@@ -822,7 +825,8 @@ release_npm_publish() {
         else
             tarball="$(release_npm_tarball_name "${version}" "${package_key#agent-quota-gateway-}")"
         fi
-        if "${publisher}" publish --access public --ignore-scripts "${tarball_dir}/${tarball}"; then
+        if "${publisher}" publish --access public --ignore-scripts \
+            "${tag_args[@]}" "${tarball_dir}/${tarball}"; then
             completed=$((completed + 1))
             published+=("${tarball}")
         else
@@ -832,4 +836,102 @@ release_npm_publish() {
             return 1
         fi
     done < <(release_npm_package_directories)
+}
+
+
+# Print every X.Y.Z version that npm serves for all packages, newest first.
+#
+# A release publishes its packages one by one, so an interrupted run leaves a
+# version that some platforms cannot install. Each package's list is read once,
+# and any failed read aborts: a registry error must not look like an incomplete
+# release and silently select an older version.
+release_npm_complete_versions() {
+    local publisher="${1:-npm}" package="" versions=""
+    local -a lists=()
+
+    while IFS= read -r package; do
+        package="@shukelabs/${package}"
+        versions="$("${publisher}" view "${package}" versions --json)" || {
+            printf '::error::could not read the npm versions of %s\n' "${package}" >&2
+            return 1
+        }
+        lists+=("${versions}")
+    done < <(release_npm_package_directories)
+
+    node - "${lists[@]}" <<'NODE'
+// npm prints a bare string instead of an array when only one version exists.
+const lists = process.argv.slice(2).map((text) => [].concat(JSON.parse(text)));
+const parts = (version) => version.split('.').map(Number);
+const newestFirst = (a, b) => {
+  const [x, y] = [parts(a), parts(b)];
+  return y[0] - x[0] || y[1] - x[1] || y[2] - x[2];
+};
+const complete = lists[0]
+  .filter((version) => /^\d+\.\d+\.\d+$/.test(version))
+  .filter((version) => lists.every((list) => list.includes(version)))
+  .sort(newestFirst);
+if (complete.length > 0) console.log(complete.join('\n'));
+NODE
+}
+
+
+# Point npm `latest` at an already published version; never tag, build or publish.
+#
+# Only the root package moves: its manifest pins the exact platform versions, so
+# their own `latest` is never consulted.
+#
+# Without a version this is the daily promotion: the newest complete version,
+# never an older one than the current `latest`. A named version is an operator's
+# decision and may move `latest` backwards to hold back a bad release.
+release_npm_promote() {
+    local requested="${1:-}" publisher="${2:-npm}"
+    local root_package='@shukelabs/agent-quota-gateway'
+    local version="${requested#v}" complete="" current=""
+
+    if [[ -n "${requested}" ]]; then
+        release_validate_version "${version}" || return 1
+    fi
+
+    # Every registry read comes before the only write.
+    complete="$(release_npm_complete_versions "${publisher}")" || return 1
+    current="$("${publisher}" view "${root_package}" dist-tags.latest)" || {
+        printf '::error::could not read the npm latest tag of %s\n' "${root_package}" >&2
+        return 1
+    }
+    [[ -n "${current}" ]] || {
+        printf '::error::npm reported no latest tag for %s\n' "${root_package}" >&2
+        return 1
+    }
+
+    if [[ -n "${requested}" ]]; then
+        grep -Fxq -- "${version}" <<<"${complete}" || {
+            printf '::error::%s is not served by npm for every package; not promoting it\n' \
+                "${version}" >&2
+            return 1
+        }
+    else
+        version="${complete%%$'\n'*}"
+        [[ -n "${version}" ]] || {
+            printf '::error::npm serves no complete version to promote\n' >&2
+            return 1
+        }
+        if [[ "${version}" != "${current}" &&
+            "$(printf '%s\n' "${version}" "${current}" | sort -V | tail -n 1)" == "${current}" ]]; then
+            printf 'npm latest is %s, ahead of the newest complete version %s; nothing to do\n' \
+                "${current}" "${version}"
+            return 0
+        fi
+    fi
+
+    if [[ "${version}" == "${current}" ]]; then
+        printf 'npm latest is already %s; nothing to do\n' "${version}"
+        return 0
+    fi
+
+    "${publisher}" dist-tag add "${root_package}@${version}" latest || {
+        printf '::error::npm dist-tag failed; check "Allow npm dist-tag" on the trusted publisher of %s\n' \
+            "${root_package}" >&2
+        return 1
+    }
+    printf 'moved npm latest from %s to %s\n' "${current}" "${version}"
 }
