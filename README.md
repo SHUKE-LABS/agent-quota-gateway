@@ -1313,7 +1313,8 @@ curl -X POST 'http://127.0.0.1:8080/_gateway/pool/auto/member/a/reprobe'
 `healthy:false` is a successful re-probe that confirmed exhaustion. Errors:
 unknown pool `404`, unknown nick `400`, disabled member `409`; a failed query
 returns `502` with `"credential rejected"` (`401`/`403`), `"no quota signal"`
-(a response without quota headers), or `"upstream unreachable"`, and leaves the
+(a response without quota headers; a non-2xx one adds its status, e.g.
+`"no quota signal (upstream status 400)"`), or `"upstream unreachable"`, and leaves the
 stored snapshot and every park untouched — a re-probe never records a park.
 Concurrent re-probes of the same nick, from any pool sharing it, share one
 upstream query; the recovery probe's 30-second cooldown does not apply to a
@@ -1883,8 +1884,9 @@ control eligibility; the backend host does. Five-hour resets never trigger a
 hello.
 
 The request is one `POST <member upstream>/responses` with the fixed body
-`{"model":"gpt-5.2-codex","input":"hi"}`, the member's credential, and a
-30-second deadline. A `(QuotaKey(), reset)` pair is attempted once per
+`{"model":"gpt-6-luna","input":[{"role":"user","content":"hi"}],"stream":true,"store":false}`,
+the member's credential, and a 30-second deadline. Upstream answers `400`
+without quota headers once that model is retired. A `(QuotaKey(), reset)` pair is attempted once per
 process, including after a failed request; two pools sharing an account
 coalesce to one request. A restart may make one additional attempt for the
 current reset. On success, returned `x-codex-*` quota headers merge into the

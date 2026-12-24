@@ -232,8 +232,8 @@ func staleFullWindow(now time.Time) quota.Snapshot {
 }
 
 // TestReprobe_codex: a chatgpt.com member is re-queried with the Codex hello
-// request and its x-codex-* windows; an empty 2xx is rejected without
-// touching the prior snapshot.
+// request and its x-codex-* windows; a response without them is rejected
+// without touching the prior snapshot.
 func TestReprobe_codex(t *testing.T) {
 	now := time.Now().UTC()
 	h := http.Header{}
@@ -257,19 +257,26 @@ func TestReprobe_codex(t *testing.T) {
 		t.Errorf("upstream got %s %s, want POST /backend-api/codex/responses", got.method, got.path)
 	}
 
-	empty, _ := fakeUpstream(t, http.StatusOK, nil)
-	emptyTarget, _ := url.Parse(empty.URL)
-	store2 := quota.NewStore()
-	store2.Put("a", staleFullWindow(now))
-	before := store2.Get("a")
-	gw2, _ := reprobeServer(t, store2, "https://chatgpt.com/backend-api/codex", "codex-token",
-		&http.Client{Transport: redirectTransport{target: emptyTarget}})
-	status, body = postReprobe(t, gw2, "auto", "a")
-	if status != http.StatusBadGateway || body["error"] != "no quota signal" {
-		t.Errorf("empty 2xx: status = %d body=%v, want 502 no quota signal", status, body)
-	}
-	if after := store2.Get("a"); !reflect.DeepEqual(before, after) {
-		t.Errorf("empty 2xx changed the prior snapshot")
+	// Without x-codex-* headers the reprobe proves nothing; a refused request
+	// also names the upstream status.
+	for code, want := range map[int]string{
+		http.StatusOK:         "no quota signal",
+		http.StatusBadRequest: "no quota signal (upstream status 400)",
+	} {
+		empty, _ := fakeUpstream(t, code, nil)
+		emptyTarget, _ := url.Parse(empty.URL)
+		store2 := quota.NewStore()
+		store2.Put("a", staleFullWindow(now))
+		before := store2.Get("a")
+		gw2, _ := reprobeServer(t, store2, "https://chatgpt.com/backend-api/codex", "codex-token",
+			&http.Client{Transport: redirectTransport{target: emptyTarget}})
+		status, body = postReprobe(t, gw2, "auto", "a")
+		if status != http.StatusBadGateway || body["error"] != want {
+			t.Errorf("headerless %d: status = %d body=%v, want 502 %s", code, status, body, want)
+		}
+		if after := store2.Get("a"); !reflect.DeepEqual(before, after) {
+			t.Errorf("headerless %d changed the prior snapshot", code)
+		}
 	}
 }
 

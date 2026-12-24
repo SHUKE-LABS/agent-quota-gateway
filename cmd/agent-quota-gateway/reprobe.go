@@ -46,6 +46,25 @@ var (
 	errReprobeUnreachable        = errors.New("upstream unreachable")
 )
 
+// noQuotaSignalError is errReprobeNoQuotaSignal for a non-2xx answer. It names
+// the upstream status, so a request upstream refuses (a retired model, say) is
+// distinguishable from a 2xx that merely lacks quota headers.
+type noQuotaSignalError struct{ status int }
+
+func (e noQuotaSignalError) Error() string {
+	return fmt.Sprintf("%v (upstream status %d)", errReprobeNoQuotaSignal, e.status)
+}
+
+func (e noQuotaSignalError) Unwrap() error { return errReprobeNoQuotaSignal }
+
+// noQuotaSignal returns the no-quota-signal error for an upstream status.
+func noQuotaSignal(status int) error {
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		return errReprobeNoQuotaSignal
+	}
+	return noQuotaSignalError{status: status}
+}
+
 // newReprobeClient returns the HTTP client operator reprobes use. Redirects
 // are not followed, the same policy as the Codex hello: a credential-bearing
 // request must never be replayed to a host the operator did not configure.
@@ -115,7 +134,7 @@ func reprobeQuery(store *quota.Store, client *http.Client, now func() time.Time)
 			observedAt := now().UTC()
 			fresh := quota.ExtractCodex(resp.Header, observedAt)
 			if !fresh.HasData() {
-				return quota.Snapshot{}, errReprobeNoQuotaSignal
+				return quota.Snapshot{}, noQuotaSignal(resp.StatusCode)
 			}
 			snap := quota.Snapshot{AsOf: observedAt}
 			snap.OverlayCodex(store.Get(b.QuotaKey()), fresh)
@@ -123,7 +142,7 @@ func reprobeQuery(store *quota.Store, client *http.Client, now func() time.Time)
 		}
 		snap := quota.Extract(resp)
 		if !hasQuotaWindow(snap) {
-			return quota.Snapshot{}, errReprobeNoQuotaSignal
+			return quota.Snapshot{}, noQuotaSignal(resp.StatusCode)
 		}
 		return snap, nil
 	}
@@ -219,7 +238,8 @@ func messagesRequest(ctx context.Context, b backend.Backend) (*http.Request, err
 // 200 carries the merged snapshot's window fields; healthy:false is a
 // successful reprobe that confirmed exhaustion. A failed query is 502 with
 // the store and parks untouched: "credential rejected" (401/403), "no quota
-// signal", or "upstream unreachable".
+// signal" (with the upstream status when it was not 2xx), or "upstream
+// unreachable".
 func reprobeHandler(pools *auto.Pools, query auto.ReprobeQuery) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -232,7 +252,10 @@ func reprobeHandler(pools *auto.Pools, query auto.ReprobeQuery) http.HandlerFunc
 		if err != nil {
 			msg := err.Error()
 			if errors.Is(err, auto.ErrReprobeQuery) {
+				var refused noQuotaSignalError
 				switch {
+				case errors.As(err, &refused):
+					msg = refused.Error()
 				case errors.Is(err, errReprobeCredentialRejected):
 					msg = errReprobeCredentialRejected.Error()
 				case errors.Is(err, errReprobeNoQuotaSignal):

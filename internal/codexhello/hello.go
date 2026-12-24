@@ -24,8 +24,15 @@ import (
 const (
 	requestTimeout = 30 * time.Second
 	idleFallback   = 10 * time.Minute
-	requestBody    = `{"model":"gpt-5.2-codex","input":"hi"}`
 	responsesPath  = "/responses"
+
+	// requestBody is the smallest request chatgpt.com accepts: it answers 400,
+	// without x-codex-* headers, to a string input, a missing stream:true or
+	// store:false, or a model outside the account's catalog. OpenAI retires
+	// models, so "upstream status 400" from the hello or a reprobe means the
+	// model needs updating; GET {base}/models?client_version=1.0.0 lists the
+	// current catalog.
+	requestBody = `{"model":"gpt-6-luna","input":[{"role":"user","content":"hi"}],"stream":true,"store":false}`
 )
 
 // Config supplies the live member view and side effects for the background
@@ -239,6 +246,9 @@ func (s *Service) send(parent context.Context, b backend.Backend) {
 		s.logFailure(b, fmt.Sprintf("upstream returned %s", resp.Status))
 		return
 	}
+
+	// Let the streamed reply finish; closing the body early would cancel it.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 
 	// Admit only quota-bearing Codex headers. In particular, an empty 2xx
 	// must not overlay the old snapshot and advance AsOf past the reset.
