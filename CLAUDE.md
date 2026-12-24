@@ -209,8 +209,9 @@ live toggle is `aqg.json`'s `debug.log_requests` via `POST /_gateway/debug`
   stays lock-free.
 - **Trust boundary = loopback** (or the deployment's network ACL/firewall
   in shared mode, e.g. a Tailscale ACL or OpenVPN overlay). No auth on
-  `/_gateway/*`; the bind address is validated at config load (loopback,
-  or a literal non-loopback, non-wildcard IP for shared mode).
+  `/_gateway/*`, but browser cross-origin writes get 403 (issue #405); the
+  bind address is validated at config load (loopback, or a literal
+  non-loopback, non-wildcard IP for shared mode).
 
 ### Admin API
 
