@@ -1,12 +1,17 @@
 package auto
 
 import (
+	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/shukebeta/agent-quota-gateway/internal/backend"
+	"github.com/shukebeta/agent-quota-gateway/internal/config"
+	"github.com/shukebeta/agent-quota-gateway/internal/configfile"
+	"github.com/shukebeta/agent-quota-gateway/internal/quota"
 )
 
 // loadMovePools builds a multi-pool Pools from explicit AQG_POOL_* env, with a
@@ -341,5 +346,135 @@ func TestMove_errors(t *testing.T) {
 	// Placement supplied for a plain target is rejected.
 	if status, _ := p.MoveMember("src", "a", "dst", []string{"a"}, false); status != http.StatusBadRequest {
 		t.Errorf("placement on plain target: status=%d, want 400", status)
+	}
+}
+
+// assertMemberDisabled checks a member's disabled flag as GET /_gateway/pool
+// reports it, both as the boolean and as the status string.
+func assertMemberDisabled(t *testing.T, p *Pools, pool, nick string, want bool) {
+	t.Helper()
+	status, ok := p.PoolStatus(pool, quota.NewStore(), nil)
+	if !ok {
+		t.Fatalf("PoolStatus(%s): unknown pool", pool)
+	}
+	for _, m := range status.Members {
+		if m.Nick != nick {
+			continue
+		}
+		if m.Disabled != want || (m.Status == "disabled") != want {
+			t.Errorf("%s/%s disabled=%v status=%q, want disabled=%v", pool, nick, m.Disabled, m.Status, want)
+		}
+		return
+	}
+	t.Errorf("%s missing from pool %s", nick, pool)
+}
+
+// TestMove_carriesDisabledIntoNewSlot proves a move into a pool without the
+// nick carries the source's disabled flag, in the pool status and in routing
+// (issue #396).
+func TestMove_carriesDisabledIntoNewSlot(t *testing.T) {
+	for _, disabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("disabled=%v", disabled), func(t *testing.T) {
+			p := loadMovePools(t, newMoveClock(), map[string]string{
+				backend.EnvPrefix + "SRC_BACKEND_A": "cred-a",
+				backend.EnvPrefix + "SRC_BACKEND_B": "cred-b",
+				backend.EnvPrefix + "DST_BACKEND_X": "cred-x",
+			})
+			if status, err := p.SetMemberDisabled("src", "a", disabled); err != nil {
+				t.Fatalf("SetMemberDisabled: status=%d err=%v", status, err)
+			}
+			if status, err := p.MoveMember("src", "a", "dst", nil, false); status != http.StatusOK || err != nil {
+				t.Fatalf("MoveMember: status=%d err=%v, want 200", status, err)
+			}
+			assertMemberDisabled(t, p, "dst", "a", disabled)
+
+			// With x out of rotation, a is the only member left to route to.
+			if status, err := p.SetMemberDisabled("dst", "x", true); err != nil {
+				t.Fatalf("disable x: status=%d err=%v", status, err)
+			}
+			b, _, exhausted := p.byPool["dst"].ResolveAuto()
+			if exhausted != disabled {
+				t.Errorf("dst exhausted=%v (nick=%q), want %v", exhausted, b.Nick, disabled)
+			}
+			if !disabled && b.Nick != "a" {
+				t.Errorf("dst selected %q, want a", b.Nick)
+			}
+		})
+	}
+}
+
+// TestMove_existingSlotKeepsDisabled proves a move onto an existing same-nick
+// slot keeps that slot's disabled flag whatever the source's is. force confirms
+// a different base_url and nothing else (issue #396).
+func TestMove_existingSlotKeepsDisabled(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		for _, srcDisabled := range []bool{false, true} {
+			for _, dstDisabled := range []bool{false, true} {
+				t.Run(fmt.Sprintf("force=%v/src=%v/dst=%v", force, srcDisabled, dstDisabled), func(t *testing.T) {
+					const srcURL = "https://u1.example"
+					dstURL := srcURL
+					if force {
+						dstURL = "https://u2.example"
+					}
+					p := loadMovePools(t, newMoveClock(), map[string]string{
+						backend.EnvPrefix + "SRC_BACKEND_A": "cred-a|" + srcURL,
+						backend.EnvPrefix + "DST_BACKEND_A": "cred-a|" + dstURL,
+						backend.EnvPrefix + "DST_BACKEND_X": "cred-x",
+					})
+					if _, err := p.SetMemberDisabled("src", "a", srcDisabled); err != nil {
+						t.Fatalf("set src flag: %v", err)
+					}
+					if _, err := p.SetMemberDisabled("dst", "a", dstDisabled); err != nil {
+						t.Fatalf("set dst flag: %v", err)
+					}
+					if status, err := p.MoveMember("src", "a", "dst", nil, force); status != http.StatusOK || err != nil {
+						t.Fatalf("MoveMember: status=%d err=%v, want 200", status, err)
+					}
+					assertMemberDisabled(t, p, "dst", "a", dstDisabled)
+					if b, ok := p.CurrentRegistry().ResolveIn("dst", "a"); !ok || b.BaseURL != srcURL {
+						t.Errorf("dst a base_url=%q ok=%v, want %s", b.BaseURL, ok, srcURL)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestMove_disabledSurvivesConfigFile proves the carried flag reaches aqg.json
+// and comes back from it, through the real marshal, write and load path
+// (issue #396).
+func TestMove_disabledSurvivesConfigFile(t *testing.T) {
+	p := loadMovePools(t, newMoveClock(), map[string]string{
+		backend.EnvPrefix + "SRC_BACKEND_A": "cred-a",
+		backend.EnvPrefix + "DST_BACKEND_X": "cred-x",
+	})
+	if _, err := p.SetMemberDisabled("src", "a", true); err != nil {
+		t.Fatalf("disable src a: %v", err)
+	}
+	if status, err := p.MoveMember("src", "a", "dst", nil, false); status != http.StatusOK || err != nil {
+		t.Fatalf("MoveMember: status=%d err=%v, want 200", status, err)
+	}
+
+	cfg, err := config.Build(config.Inputs{AnthropicBaseURL: testDefaultBaseURL})
+	if err != nil {
+		t.Fatalf("config.Build: %v", err)
+	}
+	data, err := configfile.Marshal(cfg, p.CurrentRegistry())
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "aqg.json")
+	if err := configfile.WriteAtomic(path, data); err != nil {
+		t.Fatalf("WriteAtomic: %v", err)
+	}
+	_, reg, err := configfile.LoadFile(path)
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if b, ok := reg.ResolveIn("dst", "a"); !ok || !b.Disabled {
+		t.Errorf("dst a after reload: ok=%v disabled=%v, want a disabled member", ok, b.Disabled)
+	}
+	if b, ok := reg.ResolveIn("dst", "x"); !ok || b.Disabled {
+		t.Errorf("dst x after reload: ok=%v disabled=%v, want an enabled member", ok, b.Disabled)
 	}
 }

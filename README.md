@@ -1217,9 +1217,15 @@ is `{"to": "<pool>", "placement": [...], "force": false}`:
 
 Conflict handling: a same-nick target whose resolved `base_url` matches is
 silently overwritten in place (the slot is preserved); a differing `base_url`
-returns `409` until `force: true` is sent. The move does **not** force the
-target off a healthy active member; the new order applies on the next selection
-event. Status codes: `200` on success; `400` on a missing/empty `to`, a
+returns `409` until `force: true` is sent.
+
+A move never resets the `disabled` flag. In a pool that does not have the nick
+yet, the member arrives with the source's flag, so a disabled member stays out of
+rotation. An existing same-nick slot keeps its own flag, whatever the source's
+is; `force: true` replaces only the `base_url`.
+
+The move does **not** force the target off a healthy active member; the new order
+applies on the next selection event. Status codes: `200` on success; `400` on a missing/empty `to`, a
 same-pool move, a missing source member, or an invalid/absent placement; `404`
 on an unknown source or target pool; `409` on an unresolved same-nick conflict.
 All error bodies are credential-free.
