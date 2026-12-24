@@ -379,7 +379,9 @@ background preemptor returns the ordinary route on its existing reset-driven
 cadence. Recovery waits for the latest eligible blocking quota-window reset
 when a live failed-response park spans more than one window; a statusless full
 snapshot can extend that existing park but can never create a store-only park.
-Z.AI's monthly long window remains excluded from chat recovery. A reset within
+Z.AI's monthly long window remains excluded from chat recovery. A quota reset
+never releases a member parked for a rejected credential (`401`/`403`): the
+preemptor passes over it until that park expires or is cleared. A reset within
 the five-minute cadence is handled at its reset time; a farther reset is
 rechecked at each cadence mark. Recovery does not force a synchronous switch
 or add an upstream probe. A member that resets but is immediately rate-limited

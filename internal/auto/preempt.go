@@ -176,6 +176,18 @@ func (p *Preemptor) tick() time.Duration {
 				break
 			}
 
+			// A rejected credential holds this member (issue #408). A quota
+			// reset says nothing about a credential, so do not read the 5h
+			// reset below as recovery: PreemptTo would refuse the member, and
+			// targeting it would hide a healthy lower rank until the next
+			// tick. Wake at that park's own reset rather than the union one,
+			// so a later, independent quota park is judged by the quota rules
+			// below as soon as the credential park ends.
+			if !m.authParkedUntil.IsZero() {
+				schedule(m.authParkedUntil)
+				continue
+			}
+
 			// Member is exhausted (by park, store, or both). Compute the
 			// binding recovery reset. The precise 5h reset still supersedes a
 			// conservative park, but an eligible statusless long window may
@@ -275,6 +287,7 @@ type memberState struct {
 	livePark         bool      // a failed-response park, not store-only exhaustion
 	longWindowBlocks bool      // provider's long window is chat-blocking
 	longWindowBound  bool      // live park reset already incorporates that window
+	authParkedUntil  time.Time // reset of a live credential-rejection park; zero when none
 }
 
 // preemptView snapshots the members ranked above the active one. Before
@@ -351,6 +364,7 @@ func (c *Controller) preemptView() preemptView {
 			// statusless long window must not extend it.
 			ms.livePark = false
 			ms.longWindowBound = false
+			ms.authParkedUntil = entry.reset
 		}
 		v.higher = append(v.higher, ms)
 	}
@@ -496,10 +510,14 @@ func (c *Controller) PreemptTo(nick string) bool {
 // Also drops nick's credentialPark entry (issue #254), but only when
 // windowFact is true — the header-less-429 residue this comment describes
 // is exactly that subclass, a real quota-window fact the precise store
-// reset is entitled to supersede. A 401/403 entry (windowFact false) is left
-// untouched: a precise quota-window reset says nothing about whether a
-// since-revoked credential authenticates again, so it must never clear that
-// subclass.
+// reset is entitled to supersede.
+//
+// While a 401/403 entry (authRejected) holds nick, nothing is cleared: a
+// precise quota-window reset says nothing about whether a since-revoked
+// credential authenticates again. The c.exhausted mark stays with it because
+// recoverParked iterates that map only; dropping the mark alone would end
+// background recovery while the member stays parked (issue #408). tick skips
+// such a member, so this guards a rejection recorded after its snapshot.
 //
 // Propagates the clear to sibling pools when it drops a windowFact entry,
 // same as an explicit operator clear (AC4/AC5): the preemptor's trigger
@@ -513,9 +531,14 @@ func (c *Controller) PreemptTo(nick string) bool {
 // slice after releasing p.mu, so no lock is held here to invert against.
 func (c *Controller) noteRecovered(nick string) {
 	c.mu.Lock()
+	entry, ok := c.credentialPark[nick]
+	if ok && entry.authRejected {
+		c.mu.Unlock()
+		return
+	}
 	delete(c.exhausted, nick)
 	var clearedWindowFact bool
-	if entry, ok := c.credentialPark[nick]; ok && entry.windowFact {
+	if ok && entry.windowFact {
 		delete(c.credentialPark, nick)
 		clearedWindowFact = true
 	}

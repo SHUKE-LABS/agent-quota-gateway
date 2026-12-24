@@ -619,13 +619,15 @@ func TestCredentialPark_recoveryProbeClearsCredentialPark(t *testing.T) {
 }
 
 // TestNoteRecovered_clearsWindowFactNotAuthFatal is a regression for a #254
-// rescue-review finding: the preemptor's noteRecovered used to delete only
-// c.exhausted, so a precise store-reset supersession never actually made a
+// rescue-review finding, extended by issue #408: the preemptor's
+// noteRecovered used to delete only c.exhausted, so a precise store-reset supersession never actually made a
 // credentialPark'd member selectable again. It must clear the
 // header-less-429 residue (windowFact true — a real quota-window fact the
 // precise reset is entitled to supersede) but must never clear a 401/403
 // entry (windowFact false — a precise quota reset proves nothing about
-// whether a since-revoked credential authenticates again).
+// whether a since-revoked credential authenticates again). The auth-parked
+// member keeps its c.exhausted entry too, or background recovery, which
+// iterates only that map, would never probe it again.
 func TestNoteRecovered_clearsWindowFactNotAuthFatal(t *testing.T) {
 	clock := &fixedClock{t: time.Unix(1_700_000_000, 0).UTC()}
 	c := newController(t, 0, clock, nil, "x", "y")
@@ -653,8 +655,11 @@ func TestNoteRecovered_clearsWindowFactNotAuthFatal(t *testing.T) {
 	if !yCP {
 		t.Errorf("credentialPark[y] cleared after noteRecovered, want retained (401/403 — a quota reset proves nothing about credential liveness)")
 	}
-	if xExh || yExh {
-		t.Errorf("exhausted map not cleared by noteRecovered for x or y: x=%v y=%v", xExh, yExh)
+	if xExh {
+		t.Error("exhausted[x] present after noteRecovered, want cleared")
+	}
+	if !yExh {
+		t.Error("exhausted[y] cleared after noteRecovered, want retained alongside its credential park")
 	}
 }
 
