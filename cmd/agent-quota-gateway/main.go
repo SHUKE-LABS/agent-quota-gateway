@@ -319,14 +319,14 @@ func run(configFlag string) error {
 
 	// The poller fills the quota store for backends that never emit
 	// Anthropic rate-limit headers (Z.ai / ZhipuAI, MiniMaxi) by polling
-	// each provider's proprietary quota API for the active member of each
+	// each provider's proprietary quota API for the in-use members of each
 	// pool. It is a no-op for Anthropic and any other untracked backend.
 	// NewDynamic (not New): the pool set is re-read from pools each tick, so a
 	// pool created at runtime via POST /_gateway/pool is polled without a
 	// restart (issue #202). Constructed here (before the mux wiring) so the
 	// pool handler can attach per-pool poller liveness to its response
 	// (issue #247); Run is started below.
-	qp := poller.NewDynamic(pools.PoolNames, pools.Current, pools.MarkLocalSnapshot, store, nil, 0, nil, nil)
+	qp := poller.NewDynamic(pools.PoolNames, pools.PolledMembers, pools.MarkLocalSnapshot, store, nil, 0, nil, nil)
 	// Its per-pool liveness gates the z.ai 429 absorb (issue #249).
 	pools.SetPoller(qp)
 	// Codex weekly-reset hello is a separate background path from proprietary
@@ -427,7 +427,7 @@ func run(configFlag string) error {
 
 	// The poller fills the quota store for backends that never emit
 	// Anthropic rate-limit headers (Z.ai / ZhipuAI, MiniMaxi) by polling
-	// each provider's proprietary quota API for the active member of each
+	// each provider's proprietary quota API for the in-use members of each
 	// pool. It is a no-op for Anthropic and any other untracked backend.
 	// It shares the shutdown context, so it stops when the process does.
 	// qp is constructed earlier in this function so the pool/quota/health

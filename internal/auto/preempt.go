@@ -47,7 +47,7 @@ type Preemptor struct {
 	// lastActed records, per member quota key, the precise reset value the
 	// preemptor last switched a pool back on. A member's store entry freezes
 	// at its exhausted window's reset once the pool fails off it (the poller
-	// only tracks the active member), so a member that resets but is then
+	// only tracks in-use members), so a member that resets but is then
 	// immediately re-limited would otherwise re-trigger every tick on the
 	// same stale frozen value. Skipping a reset already acted on bounds
 	// preempt-back to one probe attempt per genuine reset; reactive 429
