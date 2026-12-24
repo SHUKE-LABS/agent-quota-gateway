@@ -618,11 +618,10 @@ func TestCredentialPark_recoveryProbeClearsCredentialPark(t *testing.T) {
 	}
 }
 
-// TestNoteRecovered_clearsWindowFactNotAuthFatal is a regression for a #254
-// rescue-review finding, extended by issue #408: the preemptor's
-// noteRecovered used to delete only c.exhausted, so a precise store-reset supersession never actually made a
-// credentialPark'd member selectable again. It must clear the
-// header-less-429 residue (windowFact true — a real quota-window fact the
+// TestNoteRecovered_clearsWindowFactNotAuthFatal covers issues #254 and #408.
+// The preemptor's noteRecovered used to delete only c.exhausted, so a precise
+// store reset never made a credentialPark'd member selectable again. It must
+// clear the header-less-429 residue (windowFact true — a real quota-window fact the
 // precise reset is entitled to supersede) but must never clear a 401/403
 // entry (windowFact false — a precise quota reset proves nothing about
 // whether a since-revoked credential authenticates again). The auth-parked

@@ -230,7 +230,13 @@ func (p *Preemptor) tick() time.Duration {
 					actedReset = *qReset
 				}
 				if !p.lastActed[m.quotaKey].Equal(actedReset) {
-					c.noteRecovered(m.nick)
+					if !c.noteRecovered(m.nick) {
+						// The credential was rejected after the snapshot above
+						// (issue #408): keep looking for a healthy lower rank.
+						// The reset stays unacted, so it can still supersede a
+						// quota park that outlives the credential one.
+						continue
+					}
 					p.lastActed[m.quotaKey] = actedReset
 					target = m.nick
 					break
@@ -500,7 +506,8 @@ func (c *Controller) PreemptTo(nick string) bool {
 	return true
 }
 
-// noteRecovered clears nick's park mark. The preemptor calls it when the
+// noteRecovered clears nick's park mark, reporting false when a rejected
+// credential holds nick and the marks were therefore kept. The preemptor calls it when the
 // precise quota reset for nick has arrived but the controller's own
 // conservative park (e.g. the default 5h window applied to a 429 that
 // carried no reset header) has not yet elapsed: the precise signal
@@ -512,12 +519,14 @@ func (c *Controller) PreemptTo(nick string) bool {
 // is exactly that subclass, a real quota-window fact the precise store
 // reset is entitled to supersede.
 //
-// While a 401/403 entry (authRejected) holds nick, nothing is cleared: a
+// While a 401/403 entry (authRejected) holds nick, nothing is cleared and the
+// result is false: a
 // precise quota-window reset says nothing about whether a since-revoked
 // credential authenticates again. The c.exhausted mark stays with it because
 // recoverParked iterates that map only; dropping the mark alone would end
-// background recovery while the member stays parked (issue #408). tick skips
-// such a member, so this guards a rejection recorded after its snapshot.
+// background recovery while the member stays parked (issue #408). tick passes
+// over a member its snapshot shows as auth-parked, so this covers a rejection
+// recorded after that snapshot.
 //
 // Propagates the clear to sibling pools when it drops a windowFact entry,
 // same as an explicit operator clear (AC4/AC5): the preemptor's trigger
@@ -529,12 +538,12 @@ func (c *Controller) PreemptTo(nick string) bool {
 // for the same reason the local one is. Safe to call with c.mu released: tick's
 // caller (p.controllers(), i.e. Pools.sortedControllers) already returns its
 // slice after releasing p.mu, so no lock is held here to invert against.
-func (c *Controller) noteRecovered(nick string) {
+func (c *Controller) noteRecovered(nick string) bool {
 	c.mu.Lock()
 	entry, ok := c.credentialPark[nick]
 	if ok && entry.authRejected {
 		c.mu.Unlock()
-		return
+		return false
 	}
 	delete(c.exhausted, nick)
 	var clearedWindowFact bool
@@ -548,6 +557,7 @@ func (c *Controller) noteRecovered(nick string) {
 	if clearedWindowFact && c.propagateParkClear != nil {
 		c.propagateParkClear(nick, true)
 	}
+	return true
 }
 
 // rankLocked returns nick's position in the effective order (lower ranks

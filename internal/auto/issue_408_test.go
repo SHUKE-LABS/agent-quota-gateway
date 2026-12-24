@@ -42,6 +42,46 @@ func TestIssue408_authParkDoesNotHideNextMember(t *testing.T) {
 	issue408WantCurrent(t, c, "b")
 }
 
+// TestIssue408_rejectionAfterSnapshot: a is quota-parked in tick's snapshot and
+// its credential is rejected before tick acts on the due 5h reset. The same tick
+// must still reach healthy b. The interleaving is driven through propagatePark,
+// which preemptView calls between its snapshot and its return whenever it
+// extends some member's park, here the active c's.
+func TestIssue408_rejectionAfterSnapshot(t *testing.T) {
+	clock := &fixedClock{t: time.Unix(1_700_000_000, 0).UTC()}
+	store := quota.NewStore()
+	c := newPriorityController(t, -1, clock, io.Discard, "a,b,c", "a", "b", "c")
+	c.store = store
+	now := clock.now()
+	c.park("a", now.Add(defaultExhaustionWindow))
+	store.Put(c.resolve(t, "a").QuotaKey(), quota.Snapshot{Unified5hReset: &now, AsOf: now.Add(-time.Hour)})
+
+	full, weekly := 1.0, now.Add(48*time.Hour)
+	c.park("c", now.Add(time.Hour))
+	c.credentialPark["c"] = credentialParkEntry{reset: now.Add(time.Hour), windowFact: true}
+	store.Put(c.resolve(t, "c").QuotaKey(), quota.Snapshot{Unified7dUtilization: &full, Unified7dReset: &weekly, AsOf: now})
+	c.setCur("c")
+
+	rejected := false
+	c.propagatePark = func(string, credentialParkEntry) {
+		if rejected {
+			return // the rejection below propagates too
+		}
+		rejected = true
+		c.recordCredentialRejection(c.resolve(t, "a"), now.Add(defaultExhaustionWindow))
+		c.setCur("c") // the rejection moved the pool off the parked c
+	}
+	newPreemptor([]*Controller{c}, store, 0, clock.now, io.Discard).tick()
+
+	if !rejected {
+		t.Fatal("setup: the rejection was never interleaved")
+	}
+	issue408WantCurrent(t, c, "b")
+	if _, ok := c.exhausted["a"]; !ok || !c.credentialPark["a"].authRejected {
+		t.Error("a's credential park or its exhausted mark was dropped")
+	}
+}
+
 // TestIssue408_authParkStaysInBackgroundRecovery: the reset must not drop a
 // from the exhausted map, the only one background recovery iterates.
 func TestIssue408_authParkStaysInBackgroundRecovery(t *testing.T) {
