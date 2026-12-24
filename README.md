@@ -146,7 +146,9 @@ sibling pool could ever re-derive it from the shared store the way a
 window-backed park is derived. The gateway copies that park directly into
 every pool holding the nick the moment one pool observes it, so a revoked or
 expired account stops being selected everywhere at once rather than being
-discovered separately, pool by pool, on each one's own next `401`. Clearing it
+discovered separately, pool by pool, on each one's own next `401`. A pool that
+gains the nick later, because the member is added or moved there or the pool is
+created with it, takes over the park with it (issue #409). Clearing it
 — via `POST /_gateway/clear` or the per-nick clear — is symmetric: releasing
 it from any one pool releases it everywhere it was propagated (see
 [Clearing recorded parks](#clearing-recorded-parks)).
@@ -651,7 +653,8 @@ Codex weekly hello below is independent of member selection:
   HTTP status (issue #406). A dead account never emits a
   `429`, so without this the pool would stick to it and return the auth error
   to every client. If the same nick is a member of other pools,
-  the park is copied into every one of them immediately (issue #254) — the
+  the park is copied into every one of them immediately (issue #254), and into
+  any pool that gains the nick while the park lasts (issue #409) — the
   credential is equally dead there, and no sibling pool would otherwise learn
   that fact until its own next `401`. The park is cleared, everywhere it was
   copied to, by `POST /_gateway/clear` once the account is restored, or

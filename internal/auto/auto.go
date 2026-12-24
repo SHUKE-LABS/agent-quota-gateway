@@ -879,6 +879,7 @@ func (p *Pools) addMemberLocked(name, normalized, credential, baseURL string, pl
 			return http.StatusBadRequest, err
 		}
 	}
+	p.inheritCredentialParkLocked(c, normalized, nil)
 	p.applyRegistryLocked(next, name)
 	p.markConfigDirtyLocked()
 	fmt.Fprintf(c.logOut, "auto[%s]: added member %s\n", name, normalized)
@@ -1103,6 +1104,7 @@ func (p *Pools) MoveMember(fromPool, nick, toPool string, placement []string, fo
 	if err != nil {
 		return http.StatusBadRequest, err
 	}
+	p.inheritCredentialParkLocked(dst, normalized, src)
 	p.applyRegistryLocked(next, from, to)
 	p.markConfigDirtyLocked()
 	fmt.Fprintf(src.logOut, "auto: moved member %s from %s to %s\n", normalized, from, to)
@@ -1263,6 +1265,9 @@ func (p *Pools) CreatePoolWithMember(name, mode, nick, credential, baseURL strin
 	c.onMutate = p.onMutate
 	p.wireCredentialParkPropagation(c)
 	p.wireCredentialProbe(c)
+	if member != "" {
+		p.inheritCredentialParkLocked(c, member, nil)
+	}
 	p.byPool[normalized] = c
 	p.markConfigDirtyLocked()
 	return http.StatusCreated, nil
@@ -1668,40 +1673,107 @@ func (p *Pools) propagateCredentialPark(originPool, nick string, entry credentia
 			continue
 		}
 		c.mu.Lock()
-		changed := false
-		if existing, ok := c.credentialPark[nick]; !ok || entry.reset.After(existing.reset) {
-			c.credentialPark[nick] = entry
-			changed = true
-		} else if !existing.authRejected && entry.longWindowBound && !existing.longWindowBound {
-			existing.longWindowBound = true
-			c.credentialPark[nick] = existing
-			changed = true
-		} else if existing.windowFact && entry.since.After(existing.since) {
-			existing.since = entry.since
-			c.credentialPark[nick] = existing
-			changed = true
-		}
-		if changed {
+		existing, held := c.credentialPark[nick]
+		if merged, changed := mergeCredentialPark(existing, held, entry); changed {
+			c.credentialPark[nick] = merged
 			c.notifyMutate()
 		}
 		c.mu.Unlock()
 	}
 }
 
+// mergeCredentialPark folds entry into the park a pool already holds, if any
+// (held), and reports whether that changed it. The rules are documented on
+// propagateCredentialPark.
+func mergeCredentialPark(existing credentialParkEntry, held bool, entry credentialParkEntry) (merged credentialParkEntry, changed bool) {
+	switch {
+	case !held || entry.reset.After(existing.reset):
+		return entry, true
+	case !existing.authRejected && entry.longWindowBound && !existing.longWindowBound:
+		existing.longWindowBound = true
+		return existing, true
+	case existing.windowFact && entry.since.After(existing.since):
+		existing.since = entry.since
+		return existing, true
+	}
+	return existing, false
+}
+
+// inheritCredentialParkLocked gives dst, a pool about to gain nick, the live
+// credential park the pools already holding nick have recorded (issue #409).
+// propagateCredentialPark reaches only the pools holding nick when the park is
+// recorded, so without this a pool gaining it later would route to an account
+// the gateway already knows is refused. Parks merge as they do in propagation.
+//
+// movedFrom is the source pool of a move, nil otherwise. Its c.exhausted mirror
+// of the park goes along, because recoverParked iterates that map only: with
+// the source's record pruned, a member holding just the credentialPark entry
+// would never be probed again. A later exhausted reset dst observed itself is
+// an independent quota park and stays. Any other exhausted entry of the source
+// is not copied, the shared store represents those.
+//
+// Call it before nick becomes routable in dst, while p.reg still lists the
+// source of a move. Caller holds p.mu, so p.controller and p.CurrentRegistry
+// are off limits here, and no Controller.mu: like propagation, it takes one at
+// a time. A park recorded concurrently is not lost: its propagation waits for
+// p.mu and then finds dst in the new registry.
+func (p *Pools) inheritCredentialParkLocked(dst *Controller, nick string, movedFrom *Controller) {
+	var park credentialParkEntry
+	var mirror time.Time
+	found := false
+	now := dst.now()
+	for _, name := range p.reg.PoolNames() {
+		c, ok := p.byPool[name]
+		if !ok || c == dst {
+			continue
+		}
+		if _, ok := p.reg.ResolveIn(name, nick); !ok {
+			continue
+		}
+		c.mu.Lock()
+		if entry, held := c.credentialPark[nick]; held && now.Before(entry.reset) {
+			park, _ = mergeCredentialPark(park, found, entry)
+			found = true
+		}
+		if c == movedFrom {
+			mirror = c.exhausted[nick]
+		}
+		c.mu.Unlock()
+	}
+	if !found {
+		return
+	}
+
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	existing, held := dst.credentialPark[nick]
+	merged, changed := mergeCredentialPark(existing, held, park)
+	dst.credentialPark[nick] = merged
+	if mirror.Equal(merged.reset) && mirror.After(dst.exhausted[nick]) {
+		dst.exhausted[nick] = mirror
+		changed = true
+	}
+	if changed {
+		dst.notifyMutate()
+	}
+}
+
 // propagateCredentialParkAuthClear releases only auth-rejection parks in
 // sibling pools. It also removes the matching exhausted record written by
 // the same auth rejection, while preserving a different quota reset that may
-// have been recorded for the nick in the meantime.
+// have been recorded for the nick in the meantime. It holds p.mu for the same
+// reason as propagateCredentialParkClear.
 func (p *Pools) propagateCredentialParkAuthClear(originPool, nick string) {
-	reg := p.CurrentRegistry()
-	for _, name := range reg.PoolNames() {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, name := range p.reg.PoolNames() {
 		if name == originPool {
 			continue
 		}
-		if _, ok := reg.ResolveIn(name, nick); !ok {
+		if _, ok := p.reg.ResolveIn(name, nick); !ok {
 			continue
 		}
-		c, ok := p.controller(name)
+		c, ok := p.byPool[name]
 		if !ok {
 			continue
 		}
@@ -1716,24 +1788,27 @@ func (p *Pools) propagateCredentialParkAuthClear(originPool, nick string) {
 
 // propagateCredentialParkClear releases nick's propagated credential park in
 // every sibling pool holding it (issue #254 AC5/AC12), returning the sibling
-// pool names actually released. Same one-lock-at-a-time discipline as
-// propagateCredentialPark.
+// pool names actually released. It takes one Controller.mu at a time, like
+// propagateCredentialPark, but holds p.mu (read) across the whole loop: a pool
+// gaining nick midway could otherwise inherit the park from a sibling not yet
+// cleared and keep it, since the loop would not know that pool (issue #409).
 //
 // keepAuth leaves a sibling's auth-rejection park in place. A sibling can hold
 // one while the origin holds a quota park for the same nick (the later reset
 // wins when parks are copied), so a release justified only by quota evidence
 // must not reach it (issue #406).
 func (p *Pools) propagateCredentialParkClear(originPool, nick string, keepAuth bool) []string {
-	reg := p.CurrentRegistry()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	var released []string
-	for _, name := range reg.PoolNames() {
+	for _, name := range p.reg.PoolNames() {
 		if name == originPool {
 			continue
 		}
-		if _, ok := reg.ResolveIn(name, nick); !ok {
+		if _, ok := p.reg.ResolveIn(name, nick); !ok {
 			continue
 		}
-		c, ok := p.controller(name)
+		c, ok := p.byPool[name]
 		if !ok {
 			continue
 		}
@@ -2010,10 +2085,11 @@ type Controller struct {
 	// here or propagated in from a sibling pool that shares the nick (issue
 	// #254). Unlike c.exhausted, no store snapshot will ever teach a sibling
 	// pool about this bound, so it cannot be re-derived on read; it must be
-	// copied. Populated in two ways: locally, by record429WithSource under
-	// c.mu when storeUnrepresentable is true; and remotely, by
+	// copied. Populated in three ways: locally, by record429WithSource under
+	// c.mu when storeUnrepresentable is true; remotely, by
 	// (*Pools).propagateCredentialPark writing directly into this map under
-	// c.mu from another controller's assertion. Read alongside c.exhausted by
+	// c.mu from another controller's assertion; and when this pool gains the
+	// nick, by (*Pools).inheritCredentialParkLocked (issue #409). Read alongside c.exhausted by
 	// exhaustedUntilLocked (routing), liveParkActiveLocked (MemberStatus.Parked
 	// / the clear button), and nextParkedButResetPassedLocked (the half-open
 	// probe, which must never forward live traffic to a credential-dead
@@ -2290,10 +2366,10 @@ func (c *Controller) reconcileLocked(reg *backend.Registry) {
 			c.setActiveMemberLocked(next)
 			fmt.Fprintf(c.logOut, "auto[%s]: switched %s -> %s (member %s left the pool)\n", c.name(), gone, next, gone)
 		}
-	case c.curNick == "" && len(members) > 0:
-		if next, ok := c.firstHealthyNickLocked(); ok {
-			c.setActiveMemberLocked(next)
-		}
+	case c.curNick == "":
+		// Not only onto a healthy member: a first member can arrive with an
+		// inherited park (issue #409), and the pool still names it as active.
+		c.reanchorLocked()
 	}
 	if authReleased || c.disabled[c.curNick] {
 		c.reanchorLocked()
