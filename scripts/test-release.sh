@@ -25,7 +25,7 @@ else
     printf 'ok   - npm OIDC publish job avoids token authentication configuration\n'
 fi
 
-smoke_workflow="$(sed -n '/^  smoke:/,$p' "${ROOT}/.github/workflows/release.yml")"
+smoke_workflow="$(sed -n '/^  smoke:/,/^  promote:/p' "${ROOT}/.github/workflows/release.yml")"
 smoke_checkout_line="$(grep -nF 'uses: actions/checkout@v4' <<<"${smoke_workflow}" | sed -n '1p' | cut -d: -f1)"
 smoke_ref_line="$(grep -nF 'ref: ${{ needs.tag.outputs.tag }}' <<<"${smoke_workflow}" | sed -n '1p' | cut -d: -f1)"
 smoke_source_line="$(grep -nF 'source lib/release.sh' <<<"${smoke_workflow}" | sed -n '1p' | cut -d: -f1)"
@@ -66,6 +66,45 @@ assert_fails() {
         printf 'ok   - %s\n' "${label}"
     fi
 }
+
+# The workflow is the only place that ties events to jobs, so guard it here.
+release_workflow="${ROOT}/.github/workflows/release.yml"
+workflow_job() {
+    awk -v job="  ${1}:" '$0 == job { on = 1; print; next } on && /^  [a-z]/ { exit } on' \
+        "${release_workflow}"
+}
+assert_job_has() {
+    local job="${1}" text="${2}" label="${3}"
+    if grep -Fq -- "${text}" <<<"$(workflow_job "${job}")"; then
+        printf 'ok   - %s\n' "${label}"
+    else
+        printf 'FAIL - %s: %s job lacks %q\n' "${label}" "${job}" "${text}"
+        failures=$((failures + 1))
+    fi
+}
+assert_job_has tag "    if: github.event_name == 'push'" "only a push tags"
+assert_job_has build "    needs: tag" "build is skipped without a tag"
+assert_job_has publish "    needs: [tag, build]" "publish is skipped without a build"
+assert_job_has smoke "    needs: [tag, publish]" "smoke is skipped without a publish"
+assert_job_has publish "NPM_DIST_TAG: \${{ vars.RELEASE_CHANNELS == 'true' && 'beta' || '' }}" \
+    "RELEASE_CHANNELS arms the beta tag"
+assert_job_has publish 'npm-tarballs npm "${NPM_DIST_TAG}"' "publish passes the channel on"
+assert_job_has promote "(github.event_name == 'schedule' && vars.RELEASE_CHANNELS == 'true')" \
+    "the daily promotion waits for RELEASE_CHANNELS"
+assert_job_has promote "id-token: write" "promotion can authenticate over OIDC"
+assert_job_has promote 'release_npm_promote "${PROMOTE_VERSION}"' "promotion passes the version as data"
+if workflow_job promote | grep -Eq 'contents: write|git (push|tag)|npm publish|release_npm_publish|go build|release-tag|needs:'; then
+    printf 'FAIL - promotion must not tag, build or publish\n'
+    failures=$((failures + 1))
+else
+    printf 'ok   - promotion does not tag, build or publish\n'
+fi
+if grep -Fq "group: \${{ github.event_name == 'push' && 'release' || 'promote' }}-" "${release_workflow}"; then
+    printf 'ok   - promotions cannot displace a queued merge release\n'
+else
+    printf 'FAIL - promotions must not share the merge release concurrency group\n'
+    failures=$((failures + 1))
+fi
 
 assert_eq "$(release_next_tag "" patch)" "v0.0.1" "no tags yet, patch bump"
 assert_eq "$(release_next_tag v0.18.6 minor)" "v0.19.0" "mid-range minor bump"
@@ -422,7 +461,86 @@ mv "${publish_dir}"/*.tgz "${publish_dir}/rel/npm-tarballs/"
 assert_eq "$(grep -cv '^\./npm-tarballs/' "${publish_path_log}")" "0" \
     "relative tarball dir reaches npm as ./npm-tarballs/<file>"
 
-rm -rf "${npm_wait_dir}" "${manifest_dir}" "${unsupported_package_dir}" "${unsupported_prefix}" "${publish_dir}" \
+# Release channels: publish under beta, then promote latest.
+channel_dir="$(mktemp -d)"
+channel_log="${channel_dir}/npm.log"
+channel_stub() {
+    case "${1:-}" in
+        view) return 1 ;;
+        publish) printf '%s\n' "${*:2:$#-2}" >>"${channel_log}" ;;
+        *) return 1 ;;
+    esac
+}
+: >"${channel_log}"
+release_npm_publish 1.2.3 "${publish_dir}/rel/npm-tarballs" channel_stub "" >/dev/null
+assert_eq "$(sort -u "${channel_log}")" "--access public --ignore-scripts" \
+    "an empty dist-tag keeps the original npm publish arguments"
+: >"${channel_log}"
+release_npm_publish 1.2.3 "${publish_dir}/rel/npm-tarballs" channel_stub beta >/dev/null
+assert_eq "$(sort "${channel_log}" | uniq -c | sed 's/^ *//')" \
+    "5 --access public --ignore-scripts --tag beta" "every package publishes under beta"
+
+PROMOTE_ALL='["0.0.0-stage","0.37.9","0.37.10","0.37.11"]'
+promote_stub() {
+    case "${1:-} ${3:-}" in
+        "view versions")
+            [[ "${2}" != "${PROMOTE_FAIL_ON:-}" ]] || return 1
+            if [[ "${2}" == "${PROMOTE_LAGGING:-}" ]]; then
+                printf '%s\n' "${PROMOTE_LAGGING_VERSIONS}"
+            else
+                printf '%s\n' "${PROMOTE_ALL}"
+            fi
+            ;;
+        "view dist-tags.latest")
+            [[ "${PROMOTE_FAIL_ON:-}" != latest ]] || return 1
+            printf '%s\n' "${PROMOTE_LATEST}"
+            ;;
+        "dist-tag "*)
+            printf '%s\n' "$*" >>"${channel_log}"
+            [[ -z "${PROMOTE_TAG_FAILS:-}" ]]
+            ;;
+        *) return 1 ;;
+    esac
+}
+# assert_promote <label> <ok|fail> <promoted version or empty> [requested]
+assert_promote() {
+    local label="${1}" want_status="${2}" want_version="${3}" status=ok want_call=""
+    : >"${channel_log}"
+    release_npm_promote "${4:-}" promote_stub >"${channel_dir}/out.log" 2>&1 || status=fail
+    [[ -z "${want_version}" ]] ||
+        want_call="dist-tag add @shukelabs/agent-quota-gateway@${want_version} latest"
+    assert_eq "${status}|$(cat "${channel_log}")" "${want_status}|${want_call}" "${label}"
+}
+darwin_x64='@shukelabs/agent-quota-gateway-darwin-x64'
+
+PROMOTE_LATEST=0.37.9
+assert_promote "promotion picks the newest version numerically" ok 0.37.11
+PROMOTE_LATEST=0.37.11
+assert_promote "promotion does nothing when latest is already newest" ok ""
+PROMOTE_LATEST=0.37.9 PROMOTE_LAGGING="${darwin_x64}" \
+    PROMOTE_LAGGING_VERSIONS='["0.37.9","0.37.10"]'
+assert_promote "promotion skips an incomplete newest version" ok 0.37.10
+assert_promote "a named incomplete version is refused" fail "" 0.37.11
+PROMOTE_LATEST=0.37.11
+assert_promote "promotion without a version never moves latest backwards" ok ""
+PROMOTE_LATEST=0.37.10 PROMOTE_LAGGING_VERSIONS='"0.37.9"'
+assert_promote "a package with a single version is read" ok ""
+assert_promote "a named older version is a hold-back" ok 0.37.9 0.37.9
+PROMOTE_LAGGING_VERSIONS='["0.36.0"]'
+assert_promote "no complete version fails the promotion" fail ""
+PROMOTE_LAGGING=""
+assert_promote "a named version may carry a leading v" ok 0.37.11 v0.37.11
+assert_promote "naming the current latest does nothing" ok "" 0.37.10
+assert_promote "an unpublished version is refused" fail "" 9.9.9
+assert_promote "a malformed version is refused" fail "" "0.37.11 --force"
+PROMOTE_FAIL_ON="${darwin_x64}"
+assert_promote "an unreadable package aborts the promotion" fail ""
+PROMOTE_FAIL_ON=latest
+assert_promote "an unreadable latest tag aborts the promotion" fail ""
+PROMOTE_FAIL_ON="" PROMOTE_TAG_FAILS=1
+assert_promote "a refused dist-tag fails the promotion" fail 0.37.11
+
+rm -rf "${channel_dir}" "${npm_wait_dir}" "${manifest_dir}" "${unsupported_package_dir}" "${unsupported_prefix}" "${publish_dir}" \
     "${release_archive_dir}" "${release_archive_source_dir}" "${release_stage_parent}" \
     "${release_pack_dir}" "${release_pack_manifest_dir}"
 

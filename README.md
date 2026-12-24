@@ -1690,6 +1690,10 @@ npm install -g @shukelabs/agent-quota-gateway@<version>
 agent-quota-gateway --version
 ```
 
+Leave out `@<version>` for the stable release, or run
+`npm i -g @shukelabs/agent-quota-gateway@beta` for the newest merge (see
+[Releasing](#releasing)).
+
 The package includes `deploy/agent-quota-gateway.service` and
 `deploy/aqg.env.example` for a systemd setup. After a global install, the
 templates are under
@@ -1828,6 +1832,40 @@ tags are bare `vX.Y.Z`. Manual version steps are not part of the workflow —
 
 If a publish job is rerun after a partial release, it skips package versions
 that are already published on npm so the remaining packages can finish.
+
+### Release channels
+
+Each merge is built and published once. The npm dist-tag decides who gets it:
+
+| Channel | Install | Moves |
+| --- | --- | --- |
+| `beta` | `npm i -g @shukelabs/agent-quota-gateway@beta` | on every merge |
+| `latest` | `npm i -g @shukelabs/agent-quota-gateway` | at most once a day, at 14:00 UTC |
+
+The daily run of `.github/workflows/release.yml` points `latest` at the newest
+version that npm serves for every package. It never moves `latest` backwards,
+and it never tags, builds or publishes.
+
+To promote at another time, dispatch the same workflow. Without a version it
+follows the daily rule; with one it promotes exactly that version, older ones
+included:
+
+```bash
+gh workflow run release.yml -f version=<version>
+```
+
+Moving `latest` back holds only until the next daily run, which promotes the
+newest complete version again. Merge the fix before then.
+
+The channels are off until the repository variable `RELEASE_CHANNELS` is
+`true`. Until then every merge moves `latest` and the daily run is skipped. To
+turn them on:
+
+1. On npmjs.com, tick "Allow npm dist-tag" on the trusted publisher of
+   `@shukelabs/agent-quota-gateway`. Without it `latest` would stop moving.
+2. Dispatch a promotion of a complete version that is not `latest`, to prove the
+   permission. If it was an older one, dispatch again without a version.
+3. Run `gh variable set RELEASE_CHANNELS --body true`.
 
 ## Quota snapshots
 
