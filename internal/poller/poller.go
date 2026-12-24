@@ -35,9 +35,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -120,6 +122,7 @@ type Poller struct {
 	// pool currently sticky on an untracked member reads "stale" the
 	// same way as one whose polls are failing (pollAll records nothing
 	// for those pools, even when it polls a worker-assigned member).
+	// Entries live only as long as their pool: pollAll prunes the rest.
 	stateMu sync.Mutex
 	state   map[string]*poolState
 }
@@ -214,8 +217,16 @@ func (p *Poller) Run(ctx context.Context) {
 // has never been polled is absent from the state map; the absence is
 // itself a signal (a never-polled tracked pool, or a tracked pool
 // currently sticky on an untracked member, both read "no lastSuccess").
+//
+// Each cycle first drops the state of pools that no longer exist. Nothing
+// polls a removed or renamed pool's old name again, so its lastSuccess would
+// age past the threshold and hold /_gateway/health at "stale" until a restart
+// (issue #397). Existence is the only criterion: a pool now sticky on an
+// untracked member keeps its entry and goes stale, as README documents.
 func (p *Poller) pollAll(ctx context.Context) {
-	for _, name := range p.poolNames() {
+	names := p.poolNames()
+	p.pruneState(names)
+	for _, name := range names {
 		sticky, workers, ok := p.members(name)
 		if !ok {
 			continue
@@ -232,6 +243,15 @@ func (p *Poller) pollAll(ctx context.Context) {
 			_, _ = p.pollMember(ctx, name, b)
 		}
 	}
+}
+
+// pruneState drops the liveness state of every pool not in names.
+func (p *Poller) pruneState(names []string) {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	maps.DeleteFunc(p.state, func(name string, _ *poolState) bool {
+		return !slices.Contains(names, name)
+	})
 }
 
 // pollMember polls one member and files its snapshot. tracked is false, with

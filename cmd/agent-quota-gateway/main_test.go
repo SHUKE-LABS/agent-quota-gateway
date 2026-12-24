@@ -1224,6 +1224,70 @@ func TestHealthHandler_pollerHealth_stale(t *testing.T) {
 	}
 }
 
+// TestHealthHandler_pollerHealth_followsPoolChanges pins issue #397 on the wire
+// against the real pool registry: renaming a polled pool, removing it, then
+// removing the last one each leave poller_health omitted past the threshold.
+func TestHealthHandler_pollerHealth_followsPoolChanges(t *testing.T) {
+	clk := &livenessClock{now: time.Date(2026, 6, 14, 12, 0, 0, 0, time.UTC)}
+	_, upstream := seededPoller(t, clk, nil) // registers upstream as a tracked provider
+	// Built from a spec, not the environment: this test polls every pool it
+	// loads, so an ambient AQG_POOL_* would send real credentials upstream.
+	registry, err := backend.BuildFromSpec(backend.Spec{Pools: map[string]backend.PoolSpec{
+		"keep": {Members: map[string]backend.MemberSpec{"key-a": {Credential: "zkey-a"}}},
+		"old":  {Members: map[string]backend.MemberSpec{"key-b": {Credential: "zkey-b"}}},
+	}}, upstream.URL)
+	if err != nil {
+		t.Fatalf("BuildFromSpec: %v", err)
+	}
+	store := quota.NewStore()
+	pools := auto.NewPools(registry, store, nil, io.Discard)
+	p := poller.NewDynamic(pools.PoolNames, pools.PolledMembers, pools.MarkLocalSnapshot, store,
+		upstream.Client(), time.Hour, clk.Now, io.Discard)
+	srv := httptest.NewServer(healthHandler(configfile.PersistenceState{}, p))
+	t.Cleanup(srv.Close)
+
+	mustOK := func(status int, err error) {
+		t.Helper()
+		if status != http.StatusOK || err != nil {
+			t.Fatalf("pool mutation: status=%d err=%v", status, err)
+		}
+	}
+	// assertHealthy polls until the clock is past the stale threshold, then
+	// reads the health body.
+	assertHealthy := func(step string, wantPolled int) {
+		t.Helper()
+		for i := 0; i <= poller.StaleAfterIntervals; i++ {
+			clk.Advance(time.Hour)
+			p.PollAllForTest(context.Background())
+		}
+		if polled, _ := p.HealthSummary(); polled != wantPolled {
+			t.Errorf("%s: polled = %d; want %d", step, polled, wantPolled)
+		}
+		resp, err := http.Get(srv.URL + "/_gateway/health")
+		if err != nil {
+			t.Fatalf("%s: get: %v", step, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || bytes.Contains(body, []byte("poller_health")) {
+			t.Errorf("%s: status=%d body=%s; want 200 without poller_health", step, resp.StatusCode, body)
+		}
+	}
+
+	assertHealthy("before any change", 2)
+
+	mustOK(pools.RenamePool("old", "new"))
+	assertHealthy("after rename", 2)
+
+	mustOK(pools.RemoveMember("new", "key-b"))
+	mustOK(pools.RemovePool("new"))
+	assertHealthy("after removal", 1)
+
+	mustOK(pools.RemoveMember("keep", "key-a"))
+	mustOK(pools.RemovePool("keep"))
+	assertHealthy("after removing the last pool", 0)
+}
+
 // TestQuotaHandler_suppressesAsOfForNeverPolledTrackedPool pins AC5:
 // a tracked pool whose first poll has not yet succeeded suppresses
 // Snapshot.AsOf in the JSON view (Store.Get's read-time stamp is not

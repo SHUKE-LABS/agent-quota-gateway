@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1020,5 +1022,81 @@ func TestPoller_liveness_omittedForUntrackedBackend(t *testing.T) {
 	}
 	if _, ok := p.Status()["us"]; ok {
 		t.Error("Status() contains 'us' for an untracked backend; want absent")
+	}
+}
+
+// TestPoller_liveness_followsPoolSet pins issue #397: health counts exactly the
+// pools that still exist. A removed or renamed pool's entry must go at the next
+// cycle, while a pool that exists but yields no fresh success must stay stale.
+func TestPoller_liveness_followsPoolSet(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// change edits the live pool set; each pool maps to its sticky member.
+		change      func(pools map[string]backend.Backend, untracked, failing string)
+		wantTracked []string
+		wantStale   int
+	}{
+		{"removed, others healthy", func(m map[string]backend.Backend, _, _ string) {
+			delete(m, "b")
+		}, []string{"a"}, 0},
+		{"removed, none remain", func(m map[string]backend.Backend, _, _ string) {
+			clear(m)
+		}, []string{}, 0},
+		{"renamed", func(m map[string]backend.Backend, _, _ string) {
+			m["c"] = m["b"]
+			delete(m, "b")
+		}, []string{"a", "c"}, 0},
+		{"sticky on untracked member", func(m map[string]backend.Backend, untracked, _ string) {
+			m["b"] = backend.Backend{Pool: "b", Nick: "acct", Credential: "sk-ant", BaseURL: untracked}
+		}, []string{"a", "b"}, 1},
+		{"polls keep failing", func(m map[string]backend.Backend, _, failing string) {
+			b := m["b"]
+			b.BaseURL = failing
+			m["b"] = b
+		}, []string{"a", "b"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"data":{"limits":[{"type":"TOKENS_LIMIT","percentage":10,"nextResetTime":1}]}}`)
+			}))
+			defer srv.Close()
+			down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "down", http.StatusInternalServerError)
+			}))
+			defer down.Close()
+			for _, u := range []string{srv.URL, down.URL} {
+				withTestProvider(t, u, hostURL("/api/monitor/usage/quota/limit"), rawAuth, parseZhipu)
+			}
+
+			pools := map[string]backend.Backend{
+				"a": {Pool: "a", Nick: "key-a", Credential: "za", BaseURL: srv.URL},
+				"b": {Pool: "b", Nick: "key-b", Credential: "zb", BaseURL: srv.URL},
+			}
+			clk := &recordingClock{now: fixedNow}
+			p := NewDynamic(func() []string { return slices.Sorted(maps.Keys(pools)) },
+				func(pool string) (backend.Backend, []backend.Backend, bool) {
+					b, ok := pools[pool]
+					return b, nil, ok
+				},
+				nil, quota.NewStore(), srv.Client(), time.Hour, clk.Now, io.Discard)
+
+			p.pollAll(context.Background())
+			if polled, stale := p.HealthSummary(); polled != 2 || stale != 0 {
+				t.Fatalf("setup: HealthSummary() = (%d, %d); want (2, 0)", polled, stale)
+			}
+
+			tc.change(pools, "https://api.anthropic.com", down.URL)
+			// The first cycle settles the tracked set; the rest cross the threshold.
+			for i := 0; i <= StaleAfterIntervals; i++ {
+				clk.Set(clk.Now().Add(time.Hour))
+				p.pollAll(context.Background())
+				if got := slices.Sorted(maps.Keys(p.Status())); !slices.Equal(got, tc.wantTracked) {
+					t.Fatalf("cycle %d: tracked pools = %v; want %v", i+1, got, tc.wantTracked)
+				}
+			}
+			if _, stale := p.HealthSummary(); stale != tc.wantStale {
+				t.Errorf("HealthSummary() stale = %d past the threshold; want %d", stale, tc.wantStale)
+			}
+		})
 	}
 }

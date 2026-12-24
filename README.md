@@ -1424,7 +1424,8 @@ with no successful poll for `StaleAfterIntervals × poll_interval` (default
 pool is healthy — its absence means "ok". A tracked pool that has never
 been polled, or that is currently sticky on an untracked backend (Anthropic
 or any other provider the poller does not recognise), reads stale the same
-way: no fresh out-of-band exhaustion signal has arrived. Anthropic-only
+way: no fresh out-of-band exhaustion signal has arrived. A removed pool, or a
+renamed pool's old name, stops counting at the next poll cycle. Anthropic-only
 deployments carry no `poller_health` field at all (no tracked pools).
 
 A strict readiness probe should assert on `status` rather than a byte-for-byte
