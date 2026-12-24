@@ -3,12 +3,15 @@ package proxy_test
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,22 +53,16 @@ func newGateway(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *http
 	return gwSrv, upstream
 }
 
-// sseAttempt is the outcome of one streaming exchange through the proxy.
-// firstAt is zero when no event ever arrived.
-type sseAttempt struct {
-	firstAt time.Duration
-	events  int
-	writes  int32
-	scanErr error
-}
-
-// streamSSEOnce runs a single streaming exchange: a fake upstream writes three
-// SSE events with a 100ms gap between them, and the client reads the proxied
-// body to EOF, time-stamping the first event. Each call builds its own gateway
-// and its own write counter, so attempts never pool their counts.
-func streamSSEOnce(t *testing.T) sseAttempt {
-	t.Helper()
-
+// TestProxy_responsesStreamsWithoutBuffering proves the proxy surfaces SSE
+// frames as they arrive instead of holding them until the upstream finishes.
+// The upstream takes 300ms to write three events, so a buffering proxy cannot
+// deliver the first one inside the 250ms budget.
+//
+// Note this test does not guard `rp.FlushInterval = -1`. The stdlib forces
+// immediate flushing for any text/event-stream response and for any response of
+// unknown length (httputil.ReverseProxy.flushInterval), and this upstream is
+// both, so the field is never consulted here.
+func TestProxy_responsesStreamsWithoutBuffering(t *testing.T) {
 	var writes atomic.Int32
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -86,7 +83,7 @@ func streamSSEOnce(t *testing.T) sseAttempt {
 			flusher.Flush()
 			writes.Add(1)
 			// Sleeping after the final write as well keeps the script
-			// 300ms long, which is what makes the caller's 250ms budget
+			// 300ms long, which is what makes the 250ms budget below
 			// discriminate: drop this and a fully buffered response
 			// would surface its first event at ~200ms and pass.
 			time.Sleep(100 * time.Millisecond)
@@ -94,20 +91,7 @@ func streamSSEOnce(t *testing.T) sseAttempt {
 	})
 	gw, _ := newGateway(t, upstream)
 
-	// Deliberately bodyless. net/http defers the inbound connection's
-	// background read until the request body hits EOF, which for a
-	// request with a body lands in the middle of the streamed response
-	// and, under CPU contention, cancels the request context and kills
-	// the upstream connection mid-stream. A bodyless request starts that
-	// read up front instead (net/http/server.go, registerOnHitEOF vs the
-	// direct startBackgroundRead call). Measured with a stdlib-only
-	// reverse proxy, 200 runs each under saturating load: with a body
-	// 11-19 aborts, bodyless POST 0, bodyless GET 0.
-	//
-	// Nothing in the flush contract depends on the request body, and
-	// body passthrough is asserted by
-	// TestProxy_responsesJSONPassesThroughOpaque.
-	req, err := http.NewRequest(http.MethodPost, gw.URL+"/v1/responses", nil)
+	req, err := http.NewRequest(http.MethodPost, gw.URL+"/v1/responses", strings.NewReader(`{"stream":true}`))
 	if err != nil {
 		t.Fatalf("req: %v", err)
 	}
@@ -133,77 +117,216 @@ func streamSSEOnce(t *testing.T) sseAttempt {
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
-	out := sseAttempt{}
+	var firstAt time.Duration
+	events := 0
 	for scanner.Scan() {
 		if !strings.HasPrefix(scanner.Text(), "event: response.output_text.delta") {
 			continue
 		}
-		if out.firstAt == 0 {
-			out.firstAt = time.Since(start)
+		if firstAt == 0 {
+			firstAt = time.Since(start)
 		}
-		out.events++
+		events++
 	}
-	out.scanErr = scanner.Err()
-	out.writes = writes.Load()
-	return out
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("stream cut short: %v (events=%d writes=%d firstAt=%v)", err, events, writes.Load(), firstAt)
+	}
+	if firstAt == 0 {
+		t.Fatalf("never received first SSE event (events=%d writes=%d)", events, writes.Load())
+	}
+	if firstAt > 250*time.Millisecond {
+		t.Errorf("first event arrived at %v; proxy appears to buffer (want < 250ms)", firstAt)
+	}
+	if events != 3 || writes.Load() != 3 {
+		t.Errorf("streamed events = %d, upstream writes = %d, want 3 each", events, writes.Load())
+	}
 }
 
-// TestProxy_responsesStreamsWithoutBuffering proves the proxy surfaces SSE
-// frames as they arrive instead of holding them until the upstream finishes.
-// The upstream takes 300ms to write three events, so a buffering proxy cannot
-// deliver the first one inside the 250ms budget.
-//
-// The request is bodyless to dodge a net/http race that has nothing to do with
-// this gateway: see streamSSEOnce. Under CPU saturation the upstream connection
-// was closed mid-body, ReverseProxy logged a read error and panicked with
-// http.ErrAbortHandler, and the client's scanner saw `unexpected EOF` after a
-// single event. A pure-stdlib httputil.NewSingleHostReverseProxy with no
-// gateway code in the path reproduced it identically (issue #294).
-//
-// The bounded retry is a safety net for whatever residual environmental abort
-// remains. It is not the primary fix, and it cannot be: the aborts are
-// correlated inside a contention burst, so a run that hits one usually hits it
-// on every attempt.
-//
-// Both regression directions still fail deterministically: a buffering proxy
-// blows the 250ms budget on every attempt with no scan error, and a genuinely
-// truncating one aborts on every attempt.
-//
-// Note this test does not guard `rp.FlushInterval = -1`. The stdlib forces
-// immediate flushing for any text/event-stream response and for any response of
-// unknown length (httputil.ReverseProxy.flushInterval), and this upstream is
-// both, so the field is never consulted here.
-func TestProxy_responsesStreamsWithoutBuffering(t *testing.T) {
-	const attempts = 3
+// eofGatedBody delivers a request body normally but holds back the read that
+// follows its last byte until release is closed. That read is the transport's
+// check for EOF; under CPU load it can run after the upstream has replied.
+type eofGatedBody struct {
+	io.ReadCloser
+	remaining int64
+	release   <-chan struct{}
+	eofRead   chan struct{} // closed once the held-back read has returned
+	once      sync.Once
+}
 
-	var got sseAttempt
-	for i := 0; i < attempts; i++ {
-		got = streamSSEOnce(t)
-		if got.scanErr == nil {
-			break
+func (b *eofGatedBody) Read(p []byte) (int, error) {
+	if b.remaining > 0 {
+		n, err := b.ReadCloser.Read(p[:min(int64(len(p)), b.remaining)])
+		b.remaining -= int64(n)
+		if err == io.EOF {
+			err = nil // surfaced by the held-back read instead
 		}
-		// Never retry silently: a retry that stops being rare is worth
-		// seeing before it becomes a failure. These lines print whenever
-		// the test fails, so the failure below needs only a summary.
-		t.Logf("attempt %d/%d cut short, retrying: %v (events=%d writes=%d firstAt=%v)",
-			i+1, attempts, got.scanErr, got.events, got.writes, got.firstAt)
+		return n, err
+	}
+	<-b.release
+	n, err := b.ReadCloser.Read(p)
+	b.once.Do(func() { close(b.eofRead) })
+	return n, err
+}
+
+// TestProxy_streamSurvivesLateBodyEOF pins issue #399: the upstream has the
+// whole request and is already streaming when the transport makes its final
+// read of the inbound body. If starting the response closed that body, the read
+// fails and the transport cuts its own upstream connection mid-stream.
+func TestProxy_streamSurvivesLateBodyEOF(t *testing.T) {
+	release := make(chan struct{})
+	eofRead := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: 0\n\n")
+		_ = http.NewResponseController(w).Flush()
+		<-eofRead
+		// A failed read closes this connection just after eofRead fires.
+		// Give that time to land, or the rest of the stream could win.
+		select {
+		case <-r.Context().Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+		fmt.Fprint(w, "data: 1\n\ndata: 2\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+
+	rp, err := proxy.New(nil, nil)
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	b := backend.Backend{Pool: "api", Nick: "default", Credential: testAPIKey, BaseURL: upstream.URL}
+	next := injectBackend(b, rp)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = &eofGatedBody{ReadCloser: r.Body, remaining: r.ContentLength, release: release, eofRead: eofRead}
+		next.ServeHTTP(w, r)
+	}))
+	t.Cleanup(gw.Close)
+	// Runs before the server Closes above, which wait for their handlers.
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
+
+	resp, err := http.Post(gw.URL+"/v1/messages", "application/json", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+
+	br := bufio.NewReader(resp.Body)
+	first, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("first event: %v", err)
+	}
+	releaseOnce()
+	rest, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("stream cut short after %q: %v", first+string(rest), err)
+	}
+	if got, want := first+string(rest), "data: 0\n\ndata: 1\n\ndata: 2\n\n"; got != want {
+		t.Errorf("stream = %q, want %q", got, want)
+	}
+}
+
+// TestProxy_upstreamRepliesDuringUpload covers the wider form of issue #399:
+// the upstream starts answering while the client is still sending. The client
+// must see that answer at once, and the upstream must still get every byte.
+func TestProxy_upstreamRepliesDuringUpload(t *testing.T) {
+	const firstHalf, secondHalf = "0123456789", "abcdefghij"
+
+	gw, _ := newGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.EnableFullDuplex() // the fake upstream itself replies before reading
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: first\n")
+		_ = rc.Flush()
+		body, err := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "data: got %s err=%v\n", body, err)
+	})
+
+	// The deadline turns the pre-fix deadlock (the gateway waits for the rest
+	// of the upload, the client for the first event) into a failure.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pr, pw := io.Pipe()
+	// Cancelling alone is not enough: Do waits for the transport to stop
+	// reading the body, and that read is blocked on this pipe.
+	context.AfterFunc(ctx, func() { _ = pw.CloseWithError(ctx.Err()) })
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gw.URL+"/v1/messages", pr)
+	if err != nil {
+		t.Fatalf("req: %v", err)
+	}
+	req.ContentLength = int64(len(firstHalf) + len(secondHalf))
+	go func() { _, _ = io.WriteString(pw, firstHalf) }()
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("no response while the upload was open: %v", err)
+	}
+	defer resp.Body.Close()
+
+	br := bufio.NewReader(resp.Body)
+	first, err := br.ReadString('\n')
+	if err != nil || first != "data: first\n" {
+		t.Fatalf("first event = %q, %v", first, err)
+	}
+	go func() {
+		_, _ = io.WriteString(pw, secondHalf)
+		_ = pw.Close()
+	}()
+	rest, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("stream cut short after %q: %v", first+string(rest), err)
+	}
+	if want := "data: got " + firstHalf + secondHalf + " err=<nil>\n"; string(rest) != want {
+		t.Errorf("rest of stream = %q, want %q", rest, want)
+	}
+}
+
+// TestProxy_clientConnReusableAfterEarlyRejection guards the cost of leaving
+// the inbound body to the proxy: when an upstream rejects a request without
+// reading it, the client-to-gateway connection must still be left clean for the
+// next request. All requests go over one raw client-to-gateway socket, so a
+// second response proves that connection was reused.
+func TestProxy_clientConnReusableAfterEarlyRejection(t *testing.T) {
+	const reject = `{"error":"rejected"}`
+	gw, _ := newGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, reject)
+	})
+
+	conn, err := net.Dial("tcp", gw.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
 	}
 
-	if got.scanErr != nil {
-		// Every attempt was cut short. That is the signature of a real
-		// truncation regression, so it stays loud and reports the
-		// counters — the original flake was undiagnosable without them.
-		t.Fatalf("all %d streaming attempts were cut short mid-body", attempts)
-	}
-
-	if got.firstAt == 0 {
-		t.Fatalf("never received first SSE event (events=%d writes=%d)", got.events, got.writes)
-	}
-	if got.firstAt > 250*time.Millisecond {
-		t.Errorf("first event arrived at %v; proxy appears to buffer (want < 250ms)", got.firstAt)
-	}
-	if got.events != 3 || got.writes != 3 {
-		t.Errorf("streamed events = %d, upstream writes = %d, want 3 each", got.events, got.writes)
+	br := bufio.NewReader(conn)
+	payload := strings.Repeat("x", 64<<10)
+	for i := 0; i < 3; i++ {
+		req, err := http.NewRequest(http.MethodPost, gw.URL+"/v1/messages", strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		if err := req.Write(conn); err != nil {
+			t.Fatalf("request %d: write: %v", i, err)
+		}
+		resp, err := http.ReadResponse(br, req)
+		if err != nil {
+			t.Fatalf("request %d: read response: %v", i, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("request %d: read body: %v", i, err)
+		}
+		if resp.StatusCode != http.StatusBadRequest || string(body) != reject {
+			t.Errorf("request %d: got %d %q, want 400 %q", i, resp.StatusCode, body, reject)
+		}
+		if resp.Close {
+			t.Errorf("request %d: gateway closed the client connection", i)
+		}
 	}
 }
 

@@ -155,7 +155,22 @@ func New(observer ResponseObserver, modifier ResponseModifier) (http.Handler, er
 	}
 	rp.Transport = reqlog.WrapTransport(base)
 
-	return rp, nil
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Keep the inbound body readable after the response starts. By
+		// default the net/http HTTP/1 server drains and closes it when the
+		// response headers are written, but an upstream may reply while the
+		// transport is still reading it: mid-upload, or after the last byte
+		// but before the transport's final read for EOF. That read then
+		// fails with "invalid Read on closed Body", and the transport drops
+		// the upstream connection (HTTP/1) or stream (HTTP/2) while the
+		// response is still arriving, truncating the client's stream
+		// (issue #399).
+		//
+		// The error is ignored on purpose: a non-server or test writer may
+		// not support full duplex, and then there is nothing to turn off.
+		_ = http.NewResponseController(w).EnableFullDuplex()
+		rp.ServeHTTP(w, r)
+	}), nil
 }
 
 // StampAuth replaces any inbound credential with credential, choosing the

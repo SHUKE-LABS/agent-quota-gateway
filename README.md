@@ -246,7 +246,8 @@ contract from nick, token prefix, hostname, or request body.
   unknown or missing selector still fails closed with `403` for every
   method.
 - Streaming (SSE) is forwarded without buffering — the first event
-  reaches the client as soon as the upstream writes it.
+  reaches the client as soon as the upstream writes it, even if the
+  request is still uploading.
 - Error responses from upstream propagate to the client with the original
   status code, except those response paths handle specially: a `429` (quota),
   and a request-level `401`/`403`, which first gets an independent,
