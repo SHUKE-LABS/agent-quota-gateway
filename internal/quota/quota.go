@@ -95,7 +95,7 @@ type Snapshot struct {
 	// Anthropic extraction and the poller never set them. Unexported on
 	// purpose so they can never surface in the JSON wire shape or HasData;
 	// OverlayCodex and mergeSnapshot consult them to keep a fresh fallback
-	// from overwriting a reset that is already known. The json:"-" tag is
+	// from overwriting a known reset that is still ahead. The json:"-" tag is
 	// inert on an unexported field (encoding/json skips it regardless) and
 	// documents non-serialization.
 	unified5hResetIsFallback bool `json:"-"`
@@ -242,9 +242,10 @@ func (s *Store) Merge(key string, snap Snapshot) {
 // Codex fallback-precision gate (issue #311): a reset flagged as a
 // reset-after-seconds fallback is resolved as now+secs at observe time, so it
 // drifts on every response. A fallback reset on next therefore never
-// overwrites a reset prev already knows, whatever prev's precision — this
-// runs under Store.Merge's write lock, which is what makes the gate hold when
-// two responses to the same nick interleave the observer's
+// overwrites a reset prev already knows, whatever prev's precision, unless
+// that reset has elapsed by next.AsOf (issue #395; see fallbackSupersedes) —
+// this runs under Store.Merge's write lock, which is what makes the gate hold
+// when two responses to the same nick interleave the observer's
 // read-prev→overlay→merge sequence (a stale-prev overlay merged after a
 // precise merge must not regress it). Precise (unflagged) and nil resets keep
 // the plain fill-forward rules; the flag only ever originates in ExtractCodex,
@@ -269,12 +270,13 @@ func mergeSnapshot(prev, next Snapshot) Snapshot {
 	if out.Unified5hReset == nil {
 		out.Unified5hReset = prev.Unified5hReset
 		out.unified5hResetIsFallback = prev.unified5hResetIsFallback
-	} else if out.unified5hResetIsFallback && prev.Unified5hReset != nil {
+	} else if out.unified5hResetIsFallback && prev.Unified5hReset != nil &&
+		!fallbackSupersedes(*prev.Unified5hReset, *out.Unified5hReset, out.AsOf) {
 		// next carries a drift-prone fallback and prev already knows a reset
-		// (precise or not): keep prev's. The reset-non-nil condition is
-		// structural here — the else branch only runs with a non-nil next
-		// reset — so a flag-only malformed snapshot can never trigger the
-		// gate (plan-review round 1 note).
+		// (precise or not) that it may not supersede: keep prev's. The
+		// reset-non-nil condition is structural here — the else branch only
+		// runs with a non-nil next reset — so a flag-only malformed snapshot
+		// can never trigger the gate (plan-review round 1 note).
 		out.Unified5hReset = prev.Unified5hReset
 		out.unified5hResetIsFallback = prev.unified5hResetIsFallback
 	}
@@ -290,7 +292,8 @@ func mergeSnapshot(prev, next Snapshot) Snapshot {
 	if out.Unified7dReset == nil {
 		out.Unified7dReset = prev.Unified7dReset
 		out.unified7dResetIsFallback = prev.unified7dResetIsFallback
-	} else if out.unified7dResetIsFallback && prev.Unified7dReset != nil {
+	} else if out.unified7dResetIsFallback && prev.Unified7dReset != nil &&
+		!fallbackSupersedes(*prev.Unified7dReset, *out.Unified7dReset, out.AsOf) {
 		out.Unified7dReset = prev.Unified7dReset
 		out.unified7dResetIsFallback = prev.unified7dResetIsFallback
 	}
