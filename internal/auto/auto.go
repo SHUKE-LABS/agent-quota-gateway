@@ -2184,6 +2184,12 @@ func NewController(reg *backend.Registry, poolName string, start int, store *quo
 	}
 	start = ((start % n) + n) % n
 	c.curNick = c.members[start].Nick
+	if c.disabled[c.curNick] {
+		// With every enabled member blocked by a restored snapshot the pick
+		// above can be a disabled member, and loadState re-anchors only a pool
+		// that has a persisted entry (issue #407).
+		c.reanchorLocked()
+	}
 	return c
 }
 
@@ -2195,6 +2201,13 @@ func NewController(reg *backend.Registry, poolName string, start int, store *quo
 // observations for removed members are pruned. If the active sticky member
 // left the pool, the pointer force-switches to the next healthy member (as on
 // a removal/429); a pool that just gained its first member anchors its pointer.
+//
+// A sticky member that is now disabled is re-anchored here too (issue #407).
+// Worker traffic above concurrency 1 never moves the pointer, so waiting for an
+// ordinary request could leave the pool and quota views on the disabled member
+// for good. The pointer therefore names a disabled member only when every
+// member is disabled. Being exhausted is no trigger: the request path handles
+// that.
 //
 // A retained member whose credential changed loses its auth-rejection park: that
 // park is a fact about the credential just replaced, and nothing else retries
@@ -2282,8 +2295,10 @@ func (c *Controller) reconcileLocked(reg *backend.Registry) {
 			c.setActiveMemberLocked(next)
 		}
 	}
-	if authReleased {
+	if authReleased || c.disabled[c.curNick] {
 		c.reanchorLocked()
+	}
+	if authReleased {
 		c.notifyMutate()
 	}
 }
@@ -2932,25 +2947,13 @@ func (c *Controller) CurrentBackendForWorker(worker string) backend.Backend {
 // a worker affinity inside workerIdleTTL, in effective order. It is a read-only
 // view, like CurrentBackendForWorker: idle affinities are skipped, not pruned.
 //
-// No disabled member is returned. Disabling the sticky member leaves the
-// pointer on it until the next ordinary request, which worker-only traffic
-// never sends, so sticky is then the member reanchorLocked would choose.
-// Reporting none would let the pool's liveness go stale and turn each z.ai
-// throttle on a healthy worker member into a park (issue #249). A pool with no
-// enabled member has the zero Backend as sticky.
+// No disabled member is returned. The pointer rests on one only when every
+// member is disabled (see reconcileLocked), and sticky is then the zero Backend.
 func (c *Controller) polledMembers() (sticky backend.Backend, workers []backend.Backend) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	nick := c.curNick
-	if c.disabled[nick] {
-		if next, ok := c.firstHealthyNickLocked(); ok {
-			nick = next
-		} else {
-			nick, _ = c.soonestNickLocked()
-		}
-	}
-	if !c.disabled[nick] {
-		sticky, _ = c.backendByNickLocked(nick)
+	if !c.disabled[c.curNick] {
+		sticky = c.currentBackendLocked()
 	}
 	if c.workerConcurrency <= 1 {
 		return sticky, nil
@@ -3303,9 +3306,11 @@ func (c *Controller) persistState() PoolPersistState {
 
 // reanchorLocked moves the active pointer off a current member that is now
 // unavailable (removed, disabled, or exhausted), switching to the first healthy
-// member when one exists and otherwise to the soonest-resetting non-removed
-// member. It is a no-op when the current member is healthy. Used at startup
-// after runtime config is restored and when recovery makes a member selectable.
+// member when one exists and otherwise to the soonest-resetting enabled member.
+// It is a no-op when the current member is healthy, and keeps the pointer when
+// every member is disabled. Used at startup after runtime config is restored,
+// when recovery makes a member selectable, and when the current member is
+// disabled.
 // Caller holds c.mu.
 func (c *Controller) reanchorLocked() {
 	if len(c.members) == 0 {
