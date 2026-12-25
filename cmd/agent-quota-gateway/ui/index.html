@@ -131,12 +131,13 @@
   .pool .badge { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
   .pool .updated { margin-left: auto; font-size: 12px; color: var(--muted); font-family: var(--mono); }
 
-  /* Per-pool poller liveness indicator (issue #247). Three states:
-       .ok      — last poll within StaleAfterIntervals
-       .stale   — no recent successful poll (stale=true or never polled)
-       .failing — last poll failed (consecutive_failures > 0)
-     The textual label is rendered by JS from view.poller; the class
-     drives the colour so all three states share the same layout. */
+  /* Per-pool poller liveness indicator (issue #247). data-state values:
+       ok      — last poll within StaleAfterIntervals
+       stale   — polled before, but no recent success (stale=true)
+       failing — last poll failed (consecutive_failures > 0)
+       never   — no poll has succeeded or failed yet
+     applyPollerPresentation() sets the label and data-state; data-state
+     drives the colour so all four states share the same layout. */
   .pool .poller {
     font-size: 11px; color: var(--muted); text-transform: uppercase;
     letter-spacing: 0.04em; padding: 2px 8px; border: 1px solid var(--muted);
@@ -666,17 +667,17 @@
   }
 
   // pollerState / pollerLabel render the per-pool poller liveness
-  // indicator (issue #247). State precedence: failing > stale > ok >
-  // never. A failing pool has at least one consecutive failure; a
-  // stale pool has a stale:true flag but no recent failure; an ok pool
-  // has a recent successful poll; a never-polled pool has no
-  // last_success at all.
+  // indicator (issue #247). State precedence: failing > never > stale >
+  // ok. A failing pool has at least one consecutive failure; a
+  // never-polled pool has no last_success and no failure; a stale pool
+  // has an old last_success; an ok pool has a recent one. "never" is
+  // tested before "stale" because the server also reports a never-polled
+  // pool as stale:true (issue #425).
   function pollerState(p) {
     if (!p) return 'never';
     if ((p.consecutive_failures || 0) > 0) return 'failing';
-    if (p.stale) return 'stale';
-    if (p.last_success) return 'ok';
-    return 'never';
+    if (!p.last_success) return 'never';
+    return p.stale ? 'stale' : 'ok';
   }
 
   function pollerLabel(p, state) {
@@ -690,6 +691,29 @@
       return 'poller ok';
     }
     return 'never polled';
+  }
+
+  // applyPollerPresentation creates, updates or removes the poller badge
+  // in a pool header. The poller block comes only from /_gateway/pool,
+  // never from the /_gateway/config views a section is first built from,
+  // so applyLiveStatus must be able to add the badge later (issue #425).
+  // Untracked pools (e.g. Anthropic) have no block and get no badge.
+  function applyPollerPresentation(head, poller) {
+    var badge = head.querySelector('[data-role="poller"]');
+    if (!poller) {
+      if (badge) badge.remove();
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'poller';
+      badge.setAttribute('data-role', 'poller');
+      head.insertBefore(badge, head.querySelector('[data-role="updated"]'));
+    }
+    var state = pollerState(poller);
+    badge.setAttribute('data-state', state);
+    badge.textContent = pollerLabel(poller, state);
+    badge.title = poller.last_error ? 'Last poll error: ' + poller.last_error : '';
   }
 
   function sanitizeView(view) {
@@ -754,28 +778,14 @@
     h2.textContent = view.pool;
     head.appendChild(h2);
 
-    // Per-pool poller liveness (issue #247). Renders only when the
-    // server provided a poller block — Anthropic / untracked pools see
-    // no delta. State drives both the colour (CSS data-state hook) and
-    // the human-readable label.
-    if (view.poller) {
-      var pollerBadge = document.createElement('span');
-      pollerBadge.className = 'poller';
-      var state = pollerState(view.poller);
-      pollerBadge.setAttribute('data-state', state);
-      pollerBadge.setAttribute('data-role', 'poller');
-      pollerBadge.textContent = pollerLabel(view.poller, state);
-      if (view.poller.last_error) {
-        pollerBadge.title = 'Last poll error: ' + view.poller.last_error;
-      }
-      head.appendChild(pollerBadge);
-    }
-
     var updated = document.createElement('span');
     updated.className = 'updated';
     updated.setAttribute('data-role', 'updated');
     updated.textContent = '';
     head.appendChild(updated);
+
+    // Set only on views that went through mergeLiveStatus.
+    applyPollerPresentation(head, view.poller);
 
     if (showConcurrencyControl((view.members || []).length)) {
       var concurrency = document.createElement('button');
@@ -1547,6 +1557,7 @@
       var mergedView = {};
       Object.keys(view).forEach(function (key) { mergedView[key] = view[key]; });
       mergedView.members = members;
+      if (status.poller) mergedView.poller = status.poller;
       return mergedView;
     });
   }
@@ -1585,6 +1596,7 @@
       var upd = section.querySelector('[data-role="updated"]');
       if (upd) upd.textContent = stamp;
       if (!s) return;
+      applyPollerPresentation(section.querySelector('header'), s.poller);
       var concurrencyControl = section.querySelector('[data-role="concurrency-control"]');
       if (concurrencyControl) {
         concurrencyControl.setAttribute('data-concurrency', String(s.concurrency));
