@@ -68,6 +68,47 @@ type ResponseModifier func(*http.Response) error
 // runs after the observer and may rewrite the response (see
 // ResponseModifier).
 func New(observer ResponseObserver, modifier ResponseModifier) (http.Handler, error) {
+	return newHandler(observer, modifier, newTransport())
+}
+
+// newTransport builds the transport every inference request goes through.
+//
+// It starts from a clone of http.DefaultTransport because a bare
+// &http.Transport{} literal has none of the defaults: no proxy lookup, so
+// HTTPS_PROXY was honoured by the quota poller but not by inference, and no
+// dial or TLS handshake timeout (issue #421).
+func newTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+
+	// The proxy forwards bodies as opaque bytes, so the transport must not
+	// ask for gzip and decompress it on its own.
+	t.DisableCompression = true
+	t.IdleConnTimeout = 90 * time.Second
+
+	// Requests to an HTTPS upstream share one HTTP/2 connection. If the
+	// network path dies silently (laptop sleep, Wi-Fi or VPN change), every
+	// request on that connection hangs until the kernel gives up on the
+	// socket. So ping after 15 s without a frame, and close the connection
+	// if no answer arrives within another 15 s; the next request then dials
+	// a new one. A healthy upstream answers pings while a stream is silent,
+	// so slow first tokens and long pauses are unaffected.
+	//
+	// The Go 1.24 doc comment on Transport.HTTP2 says the field has no
+	// effect yet. It does: TestTransport_deadHTTP2ConnectionIsReplaced fails
+	// without it.
+	t.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: 15 * time.Second,
+		PingTimeout:     15 * time.Second,
+	}
+
+	// ResponseHeaderTimeout stays unset on purpose: a slow first token is
+	// normal, and no fixed limit tells it apart from a stuck upstream.
+	return t
+}
+
+// newHandler is New over a given transport, so tests can trust a test CA and
+// shorten the ping intervals.
+func newHandler(observer ResponseObserver, modifier ResponseModifier, base *http.Transport) (http.Handler, error) {
 	rp := &httputil.ReverseProxy{}
 
 	// The director re-derives scheme/host/path from the resolved
@@ -145,14 +186,6 @@ func New(observer ResponseObserver, modifier ResponseModifier) (http.Handler, er
 	// stream, which breaks Claude Code's incremental UI.
 	rp.FlushInterval = -1
 
-	// Transport tuning: keep the upstream connection pool warm but cap
-	// per-request idle time so a hung upstream does not pin goroutines
-	// forever. These values match the standard library defaults, made
-	// explicit so the SSE behavior is auditable.
-	base := &http.Transport{
-		IdleConnTimeout:    90 * time.Second,
-		DisableCompression: true,
-	}
 	rp.Transport = reqlog.WrapTransport(base)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
