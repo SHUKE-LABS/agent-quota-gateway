@@ -268,6 +268,9 @@ contract from nick, token prefix, hostname, or request body.
   output becomes a same-member `503` with `Retry-After: 30`.
   See [Pools and selectors](#pools-and-selectors).
 - One log line per request (method, path, status, duration, request ID).
+  If the response breaks off partway, the line also carries `aborted`:
+  `"client"` when the client disconnected, otherwise `"upstream"`. `status`
+  is then still the code that was sent, usually `200`.
   Request bodies, response bodies, and credential headers are never
   logged.
 - Pool-based routing. The inbound `ANTHROPIC_AUTH_TOKEN` is a local pool
@@ -986,7 +989,10 @@ chronological array of up to 60 points:
 }
 ```
 
-`errorRate` is the fraction of non-2xx responses in the bucket. Latency
+`errorRate` is `errors / volume`; a non-2xx response counts as an error. A
+request whose response breaks off partway is always counted in `volume` and
+latency. It counts as an error when the upstream side broke it, whatever
+status was already sent, and never when the client disconnected. Latency
 percentiles are nearest-rank over a bounded per-bucket sample; for streaming
 `/v1/messages` they are **full end-to-end (SSE) wall time**, not
 time-to-first-byte. Memory is bounded regardless of traffic — a fixed bucket
@@ -1489,7 +1495,7 @@ that section for the changed model.) The guarantees that follow:
   round-trip. There is no silent fallback.
 - Request and response bodies are not logged, persisted, or inspected. The
   logging middleware records only `method`, `path`, `status`, `duration`,
-  and a request ID.
+  a request ID, and which side broke an aborted response.
 - Credentials live in memory and, when a config file is in use, in the
   `aqg.json` config file at `0600` (issue #198 makes it the single source of
   truth, so it is the credential store — the gateway writes and re-reads it).

@@ -75,6 +75,10 @@ func TestMiddleware_emitsRequiredFields(t *testing.T) {
 			t.Errorf("log line missing %q: %s", key, line)
 		}
 	}
+	// Nothing beyond those: in particular no "aborted" on a normal request.
+	if len(entry) != 6 {
+		t.Errorf("log line has %d fields, want 6: %s", len(entry), line)
+	}
 	if entry["path"] != "/v1/messages" {
 		t.Errorf("path = %v, want /v1/messages", entry["path"])
 	}

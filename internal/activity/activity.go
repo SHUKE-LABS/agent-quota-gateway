@@ -58,9 +58,9 @@ type pathStat struct {
 	nSamples int
 }
 
-func (p *pathStat) record(status int, d time.Duration) {
+func (p *pathStat) record(failed bool, d time.Duration) {
 	p.count++
-	if !ok2xx(status) {
+	if failed {
 		p.errorCount++
 	}
 	p.samples[p.nSamples%sampleCap] = int64(d)
@@ -128,10 +128,17 @@ func NewWith(buckets int, granularity time.Duration, maxPaths int) *Store {
 	}
 }
 
-// Record files one request. now is passed in (not read from the clock) so tests
+// Record files one request that ran to completion; any non-2xx status counts as
+// an error. now is passed in (not read from the clock) so tests
 // are deterministic and the caller controls the timestamp. Paths beyond the
 // per-bucket cap fold into "(other)".
 func (s *Store) Record(path string, status int, d time.Duration, now time.Time) {
+	s.record(path, !ok2xx(status), d, now)
+}
+
+// record is Record for a caller that has already decided whether the request
+// failed: for an aborted stream the status alone cannot tell.
+func (s *Store) record(path string, failed bool, d time.Duration, now time.Time) {
 	epoch := now.UnixNano() / int64(s.granularity)
 	slot := int(mod(epoch, int64(len(s.buckets))))
 
@@ -148,18 +155,18 @@ func (s *Store) Record(path string, status int, d time.Duration, now time.Time) 
 	}
 
 	if ps, ok := b.paths[path]; ok {
-		ps.record(status, d)
+		ps.record(failed, d)
 		return
 	}
 	if len(b.paths) >= s.maxPaths {
 		b.other.count++
-		if !ok2xx(status) {
+		if failed {
 			b.other.errorCount++
 		}
 		return
 	}
 	ps := &pathStat{}
-	ps.record(status, d)
+	ps.record(failed, d)
 	b.paths[path] = ps
 }
 
