@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -277,7 +278,7 @@ func TestCredentialProbeInconclusiveDoesNotParkOrWriteStore(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("inconclusive probe calls after cooldown=%d, want 2", calls)
 	}
-	if after := store.Get("a"); after != before {
+	if after := store.Get("a"); !reflect.DeepEqual(after, before) {
 		t.Errorf("store changed on credential probe: before=%+v after=%+v", before, after)
 	}
 	c := p.byPool["auto"]

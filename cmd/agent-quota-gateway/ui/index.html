@@ -318,6 +318,15 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
+  /* Model-scoped windows and parks (issue #435), one per line under the
+     whole-seat value. */
+  .scoped-window, .model-parks {
+    display: block;
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
   .quota-scope {
     color: var(--muted);
     font-size: 10px;
@@ -1013,6 +1022,11 @@
       status.setAttribute('data-role', 'status');
       applyStatusPresentation(status, m);
       tdS.appendChild(status);
+      var parks = document.createElement('span');
+      parks.className = 'model-parks';
+      parks.setAttribute('data-role', 'model-parks');
+      applyModelParks(parks, m);
+      tdS.appendChild(parks);
       tr.appendChild(tdS);
 
       // Quota cells start as "-"; applyLiveStatus() fills them from
@@ -1199,6 +1213,28 @@
     badge.textContent = status;
   }
 
+  // liveModelParks lists the model families this seat is out for (issue #435).
+  // The seat keeps its normal status: it still serves every other model.
+  function liveModelParks(member) {
+    var parks = (member.snapshot && member.snapshot.model_parks) || {};
+    return Object.keys(parks).sort().filter(function (family) { return resetLive(parks[family]); });
+  }
+
+  function applyModelParks(el, member) {
+    var families = liveModelParks(member);
+    el.textContent = families.length ? 'out for ' + families.join(', ') : '';
+    el.title = families.map(function (family) {
+      return family + ' until ' + formatResetAbsolute(member.snapshot.model_parks[family]);
+    }).join('\n');
+    el.style.display = families.length ? '' : 'none';
+  }
+
+  // showsClearPark gates "Clear park" (issue #147): a whole-seat live-429 park,
+  // or a park for one model family.
+  function showsClearPark(member) {
+    return !!member.parked || liveModelParks(member).length > 0;
+  }
+
   function applyWorkerPresentation(cell, member, concurrency) {
     var state = workerPresentation(concurrency, member);
     cell.textContent = String(state.count);
@@ -1347,6 +1383,28 @@
       cell.title = absolute;
       if (typeof cell.removeAttribute === 'function') cell.removeAttribute('aria-label');
     }
+  }
+
+  // applyScopedWindows adds one line per live model-scoped window (issue #435)
+  // to the long-window cells. Call it after those cells are painted: painting
+  // clears them.
+  function applyScopedWindows(quotaCell, resetCell, snapshot) {
+    var windows = (snapshot && snapshot.unified_scoped) || {};
+    Object.keys(windows).sort().forEach(function (name) {
+      var w = windows[name];
+      if (!resetLive(w.reset)) return;
+      var line = function (cell, text) {
+        var el = document.createElement('span');
+        el.className = 'scoped-window';
+        el.textContent = name + ' ' + text;
+        cell.appendChild(el);
+        return el;
+      };
+      line(quotaCell, typeof w.utilization === 'number'
+        ? Math.floor(Math.max(0, Math.min(1, w.utilization)) * 100) + '%'
+        : (w.status || '-'));
+      line(resetCell, formatReset(w.reset, '7d')).title = formatResetAbsolute(w.reset);
+    });
   }
 
   function mkInput(type, field, placeholder) {
@@ -1685,6 +1743,8 @@
         if (!match) return;
         var badge = tr.querySelector('[data-role="status"]');
         if (badge) applyStatusPresentation(badge, match);
+        var parks = tr.querySelector('[data-role="model-parks"]');
+        if (parks) applyModelParks(parks, match);
         var workerCell = tr.querySelector('[data-role="workers"]');
         if (workerCell) applyWorkerPresentation(workerCell, match, s.concurrency);
         // Sync the toggle from the live disabled flag so it can't freeze "On"
@@ -1700,11 +1760,11 @@
           if (tl) tl.textContent = disabled ? 'Off' : 'On';
         }
         // The per-nick "Clear park" control surfaces only on a live-parked
-        // member (issue #147). parked is the reliable live-429 gate from
-        // /_gateway/pool, independent of the status string.
+        // member (issue #147): see showsClearPark. parked is the reliable
+        // live-429 gate from /_gateway/pool, independent of the status string.
         var clr = tr.querySelector('[data-role="clear-park"]');
         if (clr) {
-          clr.style.display = match.parked ? '' : 'none';
+          clr.style.display = showsClearPark(match) ? '' : 'none';
         }
         // "Reset & re-probe" (issue #350): see showsReprobe.
         var rp = tr.querySelector('[data-role="reprobe"]');
@@ -1746,6 +1806,7 @@
           // tools association; other rows retain the generic reset detail.
           applyLongReset(resetLong, isoLong, longScope);
         }
+        if (cellLong && resetLong) applyScopedWindows(cellLong, resetLong, snap);
       });
     });
 

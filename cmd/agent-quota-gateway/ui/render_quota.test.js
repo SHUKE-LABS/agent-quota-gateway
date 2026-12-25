@@ -411,6 +411,70 @@ vm.runInContext(`${html.slice(reprobeStart, reprobeEnd)}; this.reprobeMember = r
   assert.equal(badgesIn(ui.renderSection(merged[1])).length, 0, 're-render adds no badge to an untracked pool');
 }
 
+// Model-scoped limits (issue #435): the real member row, before and after a
+// poll that reports a scoped window and a family park.
+{
+  const slice = (from, to) => {
+    const a = html.indexOf(from);
+    const b = html.indexOf(to, a);
+    assert.ok(a >= 0 && b > a, `dashboard source contains ${from.trim()}`);
+    return html.slice(a, b);
+  };
+  const root = new FakeNode('main');
+  const ui = {
+    Date: FixedDate,
+    root,
+    document: { createElement: (tag) => new FakeNode(tag) },
+    cssEscape: (value) => value,
+    configStale: false,
+    reprobing: {},
+    loadConfig: () => { throw new Error('a model park must not trigger a reconcile'); },
+  };
+  vm.createContext(ui);
+  vm.runInContext([
+    html.slice(start, end),
+    slice('  function pollerState(', '  function sanitizeView('),
+    slice('  function renderSection(', '  function concurrencyInputAction('),
+    slice('  function memberKey(', '  function reprobeMember('),
+    slice('  function liveRoster(', '  function renderAll('),
+  ].join('\n'), ui);
+
+  const section = ui.renderSection({ pool: 'auto', concurrency: 1, priority: [], members: [{ nick: 'a' }] });
+  root.appendChild(section);
+  const role = (name) => section.querySelector(`[data-role="${name}"]`);
+  const poll = (snapshot) => ui.applyLiveStatus([{
+    pool: 'auto', concurrency: 1, members: [{ nick: 'a', status: 'serving', parked: false, snapshot }],
+  }]);
+  const visible = (name) => role(name).style.display !== 'none';
+  assert.equal(visible('model-parks'), false, 'a config row names no parked family');
+
+  const week = { unified_7d_utilization: 0.62, unified_7d_reset: '2026-01-04T00:00:00Z' };
+  poll({
+    ...week,
+    unified_scoped: {
+      '7d_oi': { status: 'rejected', utilization: 1, reset: '2026-01-05T02:00:00Z' },
+      '7d_old': { status: 'rejected', utilization: 1, reset: '2025-12-31T00:00:00Z' },
+      seven_day_opus: { status: 'rejected', reset: '2026-01-02T00:00:00Z' },
+    },
+    model_parks: { opus: '2026-01-02T00:00:00Z', fable: '2026-01-05T02:00:00Z', gone: '2025-12-31T00:00:00Z' },
+  });
+  const lines = (name) => role(name).querySelectorAll('.scoped-window').map((n) => n.textContent);
+  assert.deepEqual(lines('quota-long'), ['7d_oi 100%', 'seven_day_opus rejected'], 'live scoped windows are listed');
+  assert.deepEqual(lines('reset-long'), ['7d_oi 4d 2h 0m', 'seven_day_opus 1d 0h 0m'], 'each with its reset');
+  assert.match(role('quota-long').textContent, /^62%/, 'the whole-seat window stays');
+  assert.equal(role('status').textContent, 'serving', 'the seat still serves other models');
+  assert.equal(role('model-parks').textContent, 'out for fable, opus');
+  assert.match(role('model-parks').title, /^fable until 2026-01-05 .*\nopus until 2026-01-02 /);
+  assert.equal(visible('model-parks'), true);
+  assert.equal(visible('clear-park'), true, 'a family park can be cleared');
+  assert.equal(visible('reprobe'), false, 'a re-probe uses another model, so it is not offered');
+
+  poll(week);
+  assert.deepEqual(lines('quota-long'), [], 'the next poll removes the scoped lines');
+  assert.equal(visible('model-parks'), false);
+  assert.equal(visible('clear-park'), false);
+}
+
 (async () => {
   // Let the earlier handlers' pending postJSON().then(refreshAfter) chains
   // settle before the stubs below are swapped in.

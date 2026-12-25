@@ -91,6 +91,9 @@ live toggle is `aqg.json`'s `debug.log_requests` via `POST /_gateway/debug`
    `ANTHROPIC_AUTH_TOKEN` there). `backend.Middleware` extracts the
    selector (falls back to `X-Api-Key`), normalizes it, and calls
    `auto.Pools.RouteWorker` for namespaced requests or `Route` otherwise.
+   A `POST /v1/messages` goes through `RouteModel`, which wraps both and picks
+   another member when the chosen one is out for the request's model family
+   (issue #435).
 3. The router returns **403 unknown selector** (fail closed, no upstream
    round-trip), **503 + Retry-After** (whole pool exhausted — wait until
    the soonest member resets; 503 not 429 so Claude Code retries and
@@ -109,13 +112,16 @@ live toggle is `aqg.json`'s `debug.log_requests` via `POST /_gateway/debug`
    `/responses` and `/v1/responses`. **Full method+path passthrough** — the
    selector/auth boundary gates, not a route table; `/` is the catch-all,
    `/_gateway/*` mounts directly with no selector. Request and response
-   bodies remain opaque: no schema inspection or translation. Sole
-   exception: the event type (and a failure's error code) at the head of a
+   bodies remain opaque: no schema inspection or translation. Two
+   exceptions: the event type (and a failure's error code) at the head of a
    `chatgpt.com` `/responses` SSE stream, peeked before headers are sent
-   (issue #345, step 6).
+   (issue #345, step 6); and the top-level `model` of a `POST /v1/messages`
+   JSON body of up to 128 MiB (`maxInspectedBody`), read only when the pool has
+   an enabled native Anthropic member and replayed byte for byte
+   (issue #435, `internal/backend/model.go`).
 5. Response observer calls `quota.Extract` (headers only) and **merges**
    the snapshot under the backend's `QuotaKey()` — but only if it carries
-   a quota window. `mergeSnapshot` (`internal/quota/quota.go:218-247`)
+   a quota window. `mergeSnapshot` (`internal/quota/quota.go`)
    carries absent fields forward, so a response reporting only the windows
    it touched never blanks resets it taught us last time (issue #163).
    `hasQuotaWindow` is the **write** gate — `cmd/agent-quota-gateway/main.go`
@@ -125,7 +131,10 @@ live toggle is `aqg.json`'s `debug.log_requests` via `POST /_gateway/debug`
    admitted one.
 6. `pools.ModifyResponse` dispatches per-pool response handling: upstream
    **429** → synthetic **503** for a member switch, a precise pool-dry wait,
-   or a same-member transient throttle depending on the classifier; native
+   or a same-member transient throttle depending on the classifier. A
+   model-scoped Anthropic 429 parks the member for that model family only, and
+   is forwarded as is when no member can serve the family
+   (`internal/auto/model_scope.go`); native
    Anthropic **529** overload → synthetic same-member **503** with
    `Retry-After: 60`; **401/403** → park the dead credential and fail over (a
    revoked account never 429s, so without this the pool would stick to it);
@@ -196,6 +205,13 @@ live toggle is `aqg.json`'s `debug.log_requests` via `POST /_gateway/debug`
   preserve the prompt cache); for poller-tracked backends (no status)
   utilization `1.0` is the signal. The gateway never pre-empts a member
   the upstream still serves, and never probes to measure one.
+- **A model-scoped limit never takes a seat out (issue #435).** The family
+  park lives in the shared store (`Snapshot.ModelParks`, keyed by
+  `QuotaKey()`), apart from the exhausted maps. It never moves the sticky
+  pointer or a worker's affinity. `handleModelScoped429` must run before the
+  stored snapshot is consulted: an older 5h rejection there would turn it into a
+  whole-seat park until the scoped reset. The family name comes from the
+  client's body, so it is stored and shown but never logged.
 - **The config file is the single source of operator intent (issue #198).**
   A runtime change (add/remove/update/disable member, priority, create pool,
   move) builds a fresh validated `*backend.Registry` via copy-on-write

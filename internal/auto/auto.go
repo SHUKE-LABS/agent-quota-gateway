@@ -509,7 +509,9 @@ type MemberStatus struct {
 	// out of rotation — present, reset still in the future, and not reconciled
 	// away by a fresh healthy store snapshot (issue #145). It is the gate for
 	// the per-nick "clear park" affordance (issue #147): exactly the set of
-	// parks ClearExhaustedNick can usefully drop. Distinct from Status:
+	// parks ClearExhaustedNick can usefully drop, apart from model-family
+	// parks: those leave the member in rotation for other models and are
+	// listed in Snapshot.ModelParks (issue #435). Distinct from Status:
 	// a status-bearing rejected store window can report "exhausted" without
 	// being Parked, since clearing the recorded park cannot move it.
 	Parked bool `json:"parked"`
@@ -2818,13 +2820,15 @@ func (c *Controller) ResolveWorker(worker string) (backend.Backend, time.Duratio
 }
 
 // parkedNicksSnapshot returns the sorted, deduplicated union of nicks
-// currently held in c.exhausted and c.credentialPark, without clearing
-// anything — the non-destructive read ClearAllExhausted uses to compute a
-// deterministic per-pool report before any pool's clear can run (issue #254).
+// currently held in c.exhausted and c.credentialPark or parked for a model
+// family (issue #435), without clearing anything — the non-destructive read
+// ClearAllExhausted uses to compute a deterministic per-pool report before any
+// pool's clear can run (issue #254).
 func (c *Controller) parkedNicksSnapshot() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.exhausted) == 0 && len(c.credentialPark) == 0 {
+	modelParked := c.modelParkedNicksLocked()
+	if len(c.exhausted) == 0 && len(c.credentialPark) == 0 && len(modelParked) == 0 {
 		return nil
 	}
 	seen := make(map[string]bool, len(c.exhausted)+len(c.credentialPark))
@@ -2836,6 +2840,11 @@ func (c *Controller) parkedNicksSnapshot() []string {
 	for nick := range c.credentialPark {
 		if !seen[nick] {
 			seen[nick] = true
+			nicks = append(nicks, nick)
+		}
+	}
+	for _, nick := range modelParked {
+		if !seen[nick] {
 			nicks = append(nicks, nick)
 		}
 	}
@@ -2856,9 +2865,13 @@ func (c *Controller) parkedNicksSnapshot() []string {
 // cleared, sorted, plus — for any of those nicks that carried a propagated
 // credential park — the sibling pools the clear also released it in (issue
 // #254 AC5/AC12); nil when nothing here was ever propagated.
+//
+// Model-family parks (issue #435) go too. They live in the shared quota store,
+// so every pool that holds the seat gets it back.
 func (c *Controller) ClearExhausted() (cleared []string, releasedElsewhere map[string][]string) {
 	c.mu.Lock()
-	if len(c.exhausted) == 0 && len(c.credentialPark) == 0 {
+	modelParked := c.modelParkedNicksLocked()
+	if len(c.exhausted) == 0 && len(c.credentialPark) == 0 && len(modelParked) == 0 {
 		c.mu.Unlock()
 		return nil, nil
 	}
@@ -2874,6 +2887,12 @@ func (c *Controller) ClearExhausted() (cleared []string, releasedElsewhere map[s
 			cleared = append(cleared, nick)
 		}
 		propagate = append(propagate, nick)
+	}
+	for _, nick := range modelParked {
+		c.clearModelParksLocked(nick)
+		if !seen[nick] {
+			cleared = append(cleared, nick)
+		}
 	}
 	sort.Strings(cleared)
 	sort.Strings(propagate)
@@ -2905,14 +2924,16 @@ func (c *Controller) ClearExhausted() (cleared []string, releasedElsewhere map[s
 // upstream response. Returns whether a park was actually present (false is a
 // harmless no-op for an unknown or un-parked nick), plus the sibling pools
 // the clear also released the propagated park in (issue #254 AC5/AC12).
-// notifyMutate fires only when something changed.
+// notifyMutate fires only when something changed. A model-family park (issue
+// #435) counts as a park here and is dropped too.
 func (c *Controller) ClearExhaustedNick(nick string) (cleared bool, releasedElsewhere []string) {
 	c.mu.Lock()
 	_, inExhausted := c.exhausted[nick]
 	_, inCredentialPark := c.credentialPark[nick]
+	modelParked := c.clearModelParksLocked(nick)
 	if !inExhausted && !inCredentialPark {
 		c.mu.Unlock()
-		return false, nil
+		return modelParked, nil
 	}
 	delete(c.exhausted, nick)
 	delete(c.credentialPark, nick)
@@ -3176,12 +3197,15 @@ func (c *Controller) poolStatus(store *quota.Store, pl *poller.Poller, pollerMap
 			// would otherwise show that pool's data the moment the runtime
 			// add-member UI re-renders. Suppress until the first local
 			// observation so the cell renders "-" instead of a stale 100%.
-			if _, local := c.poolLocalSnapshots[nick]; local {
-				snap := store.Get(b.QuotaKey())
-				if snap.HasData() {
-					snapCopy := snap
-					ms.Snapshot = &snapCopy
-				}
+			snap := store.Get(b.QuotaKey()).WithoutElapsed(c.now())
+			if _, local := c.poolLocalSnapshots[nick]; !local {
+				// A family park steers this pool's requests even when a
+				// sibling pool recorded it, and a seat that is steered around
+				// may never be observed here. So show the park alone.
+				snap = quota.Snapshot{Backend: snap.Backend, ModelParks: snap.ModelParks, AsOf: snap.AsOf}
+			}
+			if snap.HasData() {
+				ms.Snapshot = &snap
 			}
 		}
 		members = append(members, ms)
@@ -3491,6 +3515,12 @@ func (c *Controller) modifyResponse(resp *http.Response, b backend.Backend, verd
 		}
 	}
 
+	// The seat just served this model family, so a park for it is out of date.
+	if family := backend.ModelFamilyFromContext(resp.Request.Context()); family != "" && c.store != nil &&
+		resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		c.store.ClearModelPark(b.QuotaKey(), family)
+	}
+
 	switch {
 	case resp.StatusCode == anthropicOverloadStatusCode && isNativeAnthropicBackend(b):
 		fmt.Fprintf(c.logOut, "auto[%s]: %s Anthropic 529 overload — absorbing as transient, not parking\n", c.name(), b.Nick)
@@ -3552,6 +3582,9 @@ func (c *Controller) modifyResponse(resp *http.Response, b backend.Backend, verd
 			return c.absorbNonExhaustion429(resp, b)
 		}
 		respSnap := quota.Extract(resp)
+		if handled, err := c.handleModelScoped429(resp, b, respSnap); handled {
+			return err
+		}
 		// Resolve the member entry under c.mu so a concurrent
 		// reconcileLocked (AddMember/RemoveMember/SetMemberDisabled/SetPriority/
 		// CreatePool) cannot tear c.members's header out from under the

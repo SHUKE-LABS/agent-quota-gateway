@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -34,6 +35,18 @@ type PoolRouter interface {
 // retain the no-namespace global-sticky contract.
 type WorkerPoolRouter interface {
 	RouteWorker(pool, workerNickname string) (b Backend, retryAfter time.Duration, ok, exhausted bool)
+}
+
+// ModelPoolRouter is implemented by routers that can avoid a seat which is out
+// for the request's model family only (issue #435). For POST /v1/messages the
+// middleware calls RouteModel instead of Route or RouteWorker. worker is "" for
+// a request without a worker namespace.
+//
+// family reads the request body on its first call and returns "" when the
+// family is unknown. The router calls it only when the answer can matter: never
+// for an unknown pool, so a rejected selector's body stays unread.
+type ModelPoolRouter interface {
+	RouteModel(pool, worker string, family func() string) (b Backend, retryAfter time.Duration, ok, exhausted bool)
 }
 
 const (
@@ -155,7 +168,17 @@ func Middleware(router PoolRouter, next http.Handler) http.Handler {
 		selector := normalizeName(bearerToken(r.Header.Get("Authorization")))
 
 		worker, hasWorker := WorkerNicknameFromContext(r.Context())
+		modelRouter, inspect := router.(ModelPoolRouter)
+		inspect = inspect && isMessagesRequest(r) && (!hasWorker || worker != "")
+		family := sync.OnceValue(func() string { return requestModelFamily(r, maxInspectedBody) })
+		routedFamily := ""
 		route := func(pool string) (Backend, time.Duration, bool, bool) {
+			if inspect {
+				return modelRouter.RouteModel(pool, worker, func() string {
+					routedFamily = family()
+					return routedFamily
+				})
+			}
 			if !hasWorker {
 				return router.Route(pool)
 			}
@@ -201,6 +224,9 @@ func Middleware(router PoolRouter, next http.Handler) http.Handler {
 		}
 		ctx := WithBackend(r.Context(), b)
 		ctx = WithInboundRequest(ctx, r.Method, r.URL.Path)
+		if routedFamily != "" {
+			ctx = WithModelFamily(ctx, routedFamily)
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
