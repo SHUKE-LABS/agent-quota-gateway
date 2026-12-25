@@ -10,6 +10,13 @@ After=network-online.target tailscaled.service
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/agent-quota-gateway
+# On SIGHUP the running process hands its listening socket to the binary now on
+# disk and finishes its own open requests (issue #431). NotifyAccess sets
+# $NOTIFY_SOCKET, over which it reports the new main PID; without it, SIGHUP
+# just ends the process. scripts/remote-install.sh reloads instead of
+# restarting only when this exact unit is already installed (issue #432).
+ExecReload=/bin/kill -HUP $MAINPID
+NotifyAccess=main
 # Config file (issue #198): the mutable single source of truth for pools,
 # members, credentials, priority, and disabled. It lives under the
 # StateDirectory so the DynamicUser can rewrite it when operators change pools
@@ -54,8 +61,8 @@ RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-# Only IP sockets are needed (outbound HTTPS to upstreams + the listener).
-RestrictAddressFamilies=AF_INET AF_INET6
+# IP sockets for the upstreams and the listener; AF_UNIX for $NOTIFY_SOCKET.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 [Install]
 WantedBy=multi-user.target
