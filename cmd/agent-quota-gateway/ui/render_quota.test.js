@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const { FakeNode } = require('./fake_dom.js');
 
 const html = fs.readFileSync(`${__dirname}/index.html`, 'utf8');
 const start = html.indexOf('  function concurrencyInputAction(');
@@ -326,6 +327,7 @@ for (const [member, want] of [
   assert.equal(context.showsReprobe(member), want, `reprobe visibility for ${JSON.stringify(member)}`);
 }
 
+context.setReprobing = () => {};
 const reprobeStart = html.indexOf('  function reprobeMember(');
 const reprobeEnd = html.indexOf('\n  function addSubscription(', reprobeStart);
 assert.ok(reprobeStart >= 0 && reprobeEnd > reprobeStart, 'reprobe handler exists');
@@ -334,53 +336,6 @@ vm.runInContext(`${html.slice(reprobeStart, reprobeEnd)}; this.reprobeMember = r
 // Poller badge (issue #425): run the real render, merge and live-status
 // functions on a minimal DOM, in a context of their own.
 {
-  class FakeNode {
-    constructor(tag) {
-      this.tag = tag;
-      this.children = [];
-      this.parent = null;
-      this.attributes = {};
-      this.className = '';
-      this.textContent = '';
-      this.title = '';
-      this.classList = { contains: (name) => this.className.split(' ').includes(name) };
-    }
-    setAttribute(name, value) { this.attributes[name] = String(value); }
-    getAttribute(name) { return name in this.attributes ? this.attributes[name] : null; }
-    addEventListener() {}
-    appendChild(child) { return this.insertBefore(child, null); }
-    insertBefore(child, before) {
-      const at = before ? this.children.indexOf(before) : this.children.length;
-      assert.ok(at >= 0, 'insertBefore reference is a child');
-      this.children.splice(at, 0, child);
-      child.parent = this;
-      return child;
-    }
-    remove() {
-      this.parent.children.splice(this.parent.children.indexOf(this), 1);
-      this.parent = null;
-    }
-    // Matches the last compound of a selector: tag, .class, [attr], [attr="v"].
-    matches(selector) {
-      const last = selector.split(' ').at(-1);
-      const tag = last.match(/^[a-z0-9]+/);
-      if (tag && tag[0] !== this.tag) return false;
-      for (const [, name] of last.matchAll(/\.([\w-]+)/g)) {
-        if (!this.classList.contains(name)) return false;
-      }
-      for (const [, name, value] of last.matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)) {
-        const got = this.getAttribute(name);
-        if (got === null || (value !== undefined && got !== value)) return false;
-      }
-      return true;
-    }
-    querySelectorAll(selector) {
-      return this.children.flatMap((child) =>
-        [...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector)]);
-    }
-    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-  }
-
   const slice = (from, to) => {
     const a = html.indexOf(from);
     const b = html.indexOf(to, a);
@@ -392,6 +347,7 @@ vm.runInContext(`${html.slice(reprobeStart, reprobeEnd)}; this.reprobeMember = r
     root,
     document: { createElement: (tag) => new FakeNode(tag) },
     cssEscape: (value) => value,
+    configStale: false,
     renderMembers: () => {
       const table = new FakeNode('table');
       table.className = 'members';

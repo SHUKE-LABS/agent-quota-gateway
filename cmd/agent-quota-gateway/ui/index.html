@@ -69,7 +69,9 @@
     main { padding: 16px 12px 32px; }
   }
 
-  #banner {
+  /* #offline (issue #434) is the persistent counterpart of #banner: it stays
+     until a poll fully succeeds. */
+  #banner, #offline {
     display: none;
     padding: 8px 12px;
     margin-bottom: 12px;
@@ -78,7 +80,7 @@
     color: var(--danger);
     border: 1px solid var(--danger);
   }
-  #banner.show { display: block; }
+  #banner.show, #offline.show { display: block; }
 
   /* Persistent unsaved-config warning (issue #218). Kept separate from
      #banner so transient showBanner messages neither overwrite it nor trigger
@@ -99,8 +101,9 @@
   /* Persistent env-only warning (issue #246). Distinct copy, distinct
      hue (info-blue) from both #banner (transient error, red) and #unsaved
      (lagging flush, amber) so an operator can tell at a glance which
-     failure mode the banner names. */
-  #envonly {
+     failure mode the banner names. #upgrade (issue #434) is informational
+     too and shares the hue. */
+  #envonly, #upgrade {
     display: none;
     padding: 8px 12px;
     margin-bottom: 12px;
@@ -109,7 +112,8 @@
     color: var(--accent);
     border: 1px solid var(--accent);
   }
-  #envonly.show { display: block; }
+  #envonly.show, #upgrade.show { display: block; }
+  #upgrade button { margin-left: 8px; }
 
   .pool {
     background: var(--panel);
@@ -424,7 +428,8 @@
     cursor: pointer;
     font-size: 12px;
   }
-  button.clear-park:hover, button.reprobe:hover { border-color: var(--accent); background: rgba(0, 0, 0, 0.04); }
+  button.reprobe:disabled { opacity: 0.5; cursor: progress; }
+  button.clear-park:hover, button.reprobe:hover:not(:disabled) { border-color: var(--accent); background: rgba(0, 0, 0, 0.04); }
   /* "Delete pool" — header control shown only for an empty pool (issue #233).
      margin-left:auto floats it to the header's right edge; for an empty pool the
      .updated span carries no text and collapses, so this owns the free space. */
@@ -580,6 +585,8 @@
   <span class="meta" id="version"></span>
 </header>
 <main>
+  <div id="offline" role="alert"></div>
+  <div id="upgrade" role="status"><span id="upgrade-text"></span><button type="button" id="upgrade-reload">Reload page</button></div>
   <div id="banner" role="alert"></div>
   <div id="unsaved" role="alert"></div>
   <div id="envonly" role="alert"></div>
@@ -613,8 +620,14 @@
 
   // currentViews holds the latest sanitized config views, so the move flow can
   // enumerate candidate target pools and inspect a target's type/membership
-  // without re-fetching. Set on every renderAll().
-  var currentViews = [];
+  // without re-fetching. Set on every renderAll(); null until a config load has
+  // succeeded once, which is how "not loaded" differs from "no pools".
+  var currentViews = null;
+
+  // configStale marks the rendered config as unconfirmed: no load has succeeded
+  // yet, the last one failed, or an action got no answer and may have applied.
+  // The next poll that reaches the gateway reloads the config (issue #434).
+  var configStale = true;
 
   function showBanner(msg) {
     banner.textContent = msg;
@@ -740,8 +753,19 @@
     };
   }
 
+  // Without a limit, a host that drops packets leaves fetch pending for minutes
+  // and neither the notice nor an action's error would appear. The write limit
+  // must exceed the server's own 30 s bound on a re-probe.
+  var READ_TIMEOUT_MS = 10000;
+  var WRITE_TIMEOUT_MS = 60000;
+
+  // fetchJSON never rejects: it resolves to null when no complete answer
+  // arrived (network failure or timeout), so callers handle that next to the
+  // HTTP errors.
   function fetchJSON(url, opts) {
-    return fetch(url, opts || {}).then(function (resp) {
+    opts = opts || {};
+    opts.signal = AbortSignal.timeout(opts.method ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS);
+    return fetch(url, opts).then(function (resp) {
       var ct = resp.headers.get('content-type') || '';
       // Only /_gateway/config sets these; harmless (false / empty) elsewhere.
       // Read here so loadConfig can surface the unsaved-config warning
@@ -756,6 +780,9 @@
         return { status: resp.status, ok: resp.ok, body: body, unsavedConfig: unsavedConfig, persistenceMode: persistenceMode };
       });
       return p;
+    }).catch(function (e) {
+      console.error('request failed', url, e);
+      return null;
     });
   }
 
@@ -1046,8 +1073,8 @@
       rp.type = 'button';
       rp.className = 'reprobe';
       rp.setAttribute('data-role', 'reprobe');
-      rp.textContent = 'Reset & re-probe';
-      rp.style.display = 'none';
+      rp.setAttribute('data-member', memberKey(view.pool, m.nick));
+      applyReprobePresentation(rp, false);
       rp.addEventListener('click', function () {
         reprobeMember(view.pool, m.nick);
       });
@@ -1272,6 +1299,10 @@
     var d = new Date(iso);
     if (isNaN(d.getTime())) return '';
     if (d.getTime() - Date.now() <= 0) return '';
+    return formatLocalTime(d);
+  }
+
+  function formatLocalTime(d) {
     var pad = function (n) { return String(n).padStart(2, '0'); };
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
       ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
@@ -1395,23 +1426,32 @@
     host.appendChild(section);
   }
 
+  // loadConfig resolves to the sanitized views, or to null when the load failed.
   function loadConfig() {
     return fetchJSON('/_gateway/config').then(function (r) {
-      if (!r.ok || !Array.isArray(r.body)) {
-        showBanner('Failed to load /_gateway/config (status ' + r.status + ')');
+      if (!r || !r.ok || !Array.isArray(r.body)) {
         // Leave the unsaved warning as-is: a failed fetch is not evidence the
         // on-disk flush succeeded, so don't clear a standing warning here.
-        return [];
+        configStale = true;
+        return null;
       }
+      configStale = false;
       showUnsaved(r.unsavedConfig);
       showEnvOnly(r.persistenceMode);
       return r.body.map(sanitizeView);
     });
   }
 
+  // renderConfig renders a loadConfig result. A failed load keeps the pools
+  // already on screen: an empty list would claim that none are configured.
+  function renderConfig(views) {
+    if (views) renderAll(views);
+    else if (!currentViews) renderEmpty('Could not load the pool configuration. Retrying…');
+  }
+
   function loadStatus() {
     return fetchJSON('/_gateway/pool').then(function (r) {
-      if (!r.ok || !Array.isArray(r.body)) return null;
+      if (!r || !r.ok || !Array.isArray(r.body)) return null;
       return r.body;
     });
   }
@@ -1422,7 +1462,7 @@
   // appends every member — including disabled ones — unconditionally).
   // renderedRoster walks the same shape from the DOM (section[data-pool]
   // → tr[data-nick]). applyLiveStatus diffs the two via rosterEqual and
-  // triggers loadConfig().then(renderAll) via scheduleReconcile when they
+  // triggers a config reload and re-render via scheduleReconcile when they
   // disagree (issue #250): a membership change made outside this tab —
   // another session, a curl, a restart that drops unsaved runtime
   // mutations — would otherwise keep rendering here as if it hadn't
@@ -1518,17 +1558,16 @@
     }
   }
 
-  // reconcileInFlight guards against a second reconcile being scheduled
-  // while the first is still in flight. Each tick has exactly one
-  // applyLiveStatus call, so the within-tick case is moot; the real value
-  // is cross-tick — a slow /_gateway/config (or a fresh divergence in
-  // the 3s window before the in-flight fetch resolves) would otherwise
-  // stack a second renderAll on top, double-rebuilding the tree and
-  // clobbering whatever restoreInputState had just put back. The flag is
+  // reconciling, the promise of the running reconcile or null, guards against
+  // a second reconcile being scheduled while the first is still in flight.
+  // Each tick has exactly one applyLiveStatus call, so the within-tick case is
+  // moot; the real value is an action's own refresh running next to the poll,
+  // which would otherwise stack a second renderAll on top, double-rebuilding
+  // the tree and clobbering whatever restoreInputState had just put back. It is
   // set when scheduling, cleared in the same chain after renderAll and
   // restoreInputState have both run. The latest live status is retained
   // for the in-flight render so a concurrency-1 worker column is not lost.
-  var reconcileInFlight = false;
+  var reconciling = null;
   var pendingLiveStatuses = null;
 
   function mergeLiveStatus(views, statuses) {
@@ -1562,23 +1601,32 @@
     });
   }
 
+  // scheduleReconcile returns a promise that settles when the reconcile is done,
+  // so the poll can tell whether the config is current.
   function scheduleReconcile(statuses) {
     if (Array.isArray(statuses)) pendingLiveStatuses = statuses;
-    if (reconcileInFlight) return;
-    reconcileInFlight = true;
-    var captured = captureInputState();
-    loadConfig().then(function (views) {
+    if (reconciling) return reconciling;
+    reconciling = loadConfig().then(function (views) {
       var live = pendingLiveStatuses;
       pendingLiveStatuses = null;
+      if (!views) {
+        renderConfig(null);
+        return;
+      }
+      // Captured here, not before the load, so text typed meanwhile survives.
+      var captured = captureInputState();
       renderAll(mergeLiveStatus(views, live));
       restoreInputState(captured);
+    }).catch(function (e) {
+      console.error('reconcile failed', e);
     }).then(function () {
-      reconcileInFlight = false;
-    }).catch(function () {
-      reconcileInFlight = false;
+      reconciling = null;
     });
+    return reconciling;
   }
 
+  // applyLiveStatus returns the reconcile's promise when it started or joined
+  // one.
   function applyLiveStatus(statuses) {
     if (!statuses) return;
     var byPool = {};
@@ -1634,7 +1682,7 @@
         // "Reset & re-probe" (issue #350): see showsReprobe.
         var rp = tr.querySelector('[data-role="reprobe"]');
         if (rp) {
-          rp.style.display = showsReprobe(match) ? '' : 'none';
+          applyReprobePresentation(rp, showsReprobe(match));
         }
         var snap = match.snapshot || null;
         // Pull each window's reset ISO once so the quota cell and its
@@ -1674,7 +1722,9 @@
       });
     });
 
-    // Reconcile when the polled roster disagrees with the rendered one.
+    // Reconcile when the config is stale, or the polled roster disagrees with
+    // the rendered one. The rosters alone miss a config that never loaded on a
+    // gateway without pools: both are empty.
     // Diff runs from the already-selected sections / statuses — no extra
     // DOM walk in the steady state. Schedules a single re-render; the
     // in-flight guard above coalesces any further divergence the
@@ -1694,8 +1744,8 @@
       var hasWorkers = !!(table && table.classList.contains('with-workers'));
       return wantsWorkers !== hasWorkers;
     });
-    if (concurrencyChanged || workerColumnChanged || !rosterEqual(liveRoster(statuses), renderedRoster())) {
-      scheduleReconcile(statuses);
+    if (configStale || concurrencyChanged || workerColumnChanged || !rosterEqual(liveRoster(statuses), renderedRoster())) {
+      return scheduleReconcile(statuses);
     }
   }
 
@@ -1757,6 +1807,32 @@
       .then(function (r) { return refreshAfter(r, 'Failed to clear park'); });
   }
 
+  // reprobing holds the members whose re-probe has not answered yet. It lives
+  // outside the DOM because a re-render during the request (up to 30 s) builds
+  // a new button, which must come up disabled as well.
+  var reprobing = {};
+
+  function memberKey(pool, nick) { return pool + '/' + nick; }
+
+  // A running re-probe stays visible even when the member no longer needs one.
+  function applyReprobePresentation(btn, shown) {
+    var running = reprobing[btn.getAttribute('data-member')] === true;
+    btn.disabled = running;
+    btn.textContent = running ? 'Re-probing…' : 'Reset & re-probe';
+    btn.style.display = shown || running ? '' : 'none';
+  }
+
+  function setReprobing(pool, nick, running) {
+    var key = memberKey(pool, nick);
+    if (running) reprobing[key] = true;
+    else delete reprobing[key];
+    root.querySelectorAll('[data-role="reprobe"]').forEach(function (btn) {
+      if (btn.getAttribute('data-member') === key) {
+        applyReprobePresentation(btn, btn.style.display !== 'none');
+      }
+    });
+  }
+
   function reprobeMember(pool, nick) {
     // Spends one minimal upstream request against this member's quota, so
     // confirm. A still-exhausted upstream leaves the member exhausted.
@@ -1766,8 +1842,10 @@
       'If upstream reports capacity the member returns to rotation; if it is ' +
       'still exhausted it stays out with the upstream\'s reset.');
     if (!ok) { return Promise.resolve(); }
+    setReprobing(pool, nick, true);
     return postJSON('/_gateway/pool/' + encodeURIComponent(pool) + '/member/' + encodeURIComponent(nick) + '/reprobe', null)
       .then(function (r) {
+        setReprobing(pool, nick, false);
         if (r && r.ok && r.body && r.body.healthy === false) {
           showBanner('Re-probe: "' + nick + '" stays out of rotation: its quota is still exhausted or its key was rejected');
         }
@@ -1845,8 +1923,7 @@
       'Remove subscription "' + nick + '" from pool "' + pool + '"?\n\n' +
       'This is permanent and cannot be undone.');
     if (!ok) { return; }
-    fetchJSON('/_gateway/pool/' + encodeURIComponent(pool) + '/member/' + encodeURIComponent(nick),
-      { method: 'DELETE', headers: { 'Accept': 'application/json' } })
+    sendJSON('DELETE', '/_gateway/pool/' + encodeURIComponent(pool) + '/member/' + encodeURIComponent(nick))
       .then(function (r) { return refreshAfter(r, 'Failed to remove subscription'); });
   }
 
@@ -1858,8 +1935,7 @@
     // The pool may have gained a member between render and click; the API then
     // returns 409 and refreshAfter surfaces that server error rather than
     // failing silently (issue #233).
-    fetchJSON('/_gateway/pool/' + encodeURIComponent(pool),
-      { method: 'DELETE', headers: { 'Accept': 'application/json' } })
+    sendJSON('DELETE', '/_gateway/pool/' + encodeURIComponent(pool))
       .then(function (r) { return refreshAfter(r, 'Failed to delete pool'); });
   }
 
@@ -1877,10 +1953,7 @@
     // refreshAfter surfaces 400 (empty / identical-after-normalize) / 404
     // (unknown pool) / 409 (collides with another pool) via the error banner,
     // matching the pattern other mutation controls use.
-    fetchJSON('/_gateway/pool/' + encodeURIComponent(pool) + '/rename',
-      { method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-        body: JSON.stringify({ name: newName }) })
+    postJSON('/_gateway/pool/' + encodeURIComponent(pool) + '/rename', { name: newName })
       .then(function (r) { return refreshAfter(r, 'Failed to rename pool'); });
   }
 
@@ -1942,7 +2015,7 @@
         var ok = window.confirm(
           'Target already has "' + nick + '" configured differently (key or base_url).\n\n' +
           'Overwrite the target member?');
-        if (!ok) { return loadConfig().then(renderAll); }
+        if (!ok) { return loadConfig().then(renderConfig); }
         var forced = {};
         Object.keys(body).forEach(function (k) { forced[k] = body[k]; });
         forced.force = true;
@@ -1952,8 +2025,11 @@
     });
   }
 
-  function postJSON(url, body) {
-    var opts = { method: 'POST', headers: { 'Accept': 'application/json' } };
+  // sendJSON is the only path for non-GET requests. Like fetchJSON it resolves to
+  // null when no answer arrived; pass the result to refreshAfter or
+  // showActionError so the failure is visible.
+  function sendJSON(method, url, body) {
+    var opts = { method: method, headers: { 'Accept': 'application/json' } };
     if (body !== null && body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -1961,14 +2037,28 @@
     return fetchJSON(url, opts);
   }
 
+  function postJSON(url, body) { return sendJSON('POST', url, body); }
+
+  function showActionError(resp, msg) {
+    var err = resp
+      ? (resp.body && resp.body.error) || ('status ' + resp.status)
+      : 'no answer from the gateway';
+    showBanner(msg + ': ' + err);
+  }
+
   function refreshAfter(resp, msg) {
     if (resp && resp.ok) {
-      return loadConfig().then(renderAll).then(loadStatus).then(applyLiveStatus);
+      return loadConfig().then(renderConfig).then(loadStatus).then(applyLiveStatus);
     }
-    var err = (resp && resp.body && resp.body.error) || (resp ? ('status ' + resp.status) : 'network error');
-    showBanner(msg + ': ' + err);
+    showActionError(resp, msg);
+    if (!resp) {
+      // The write may still have applied. Reloading now would most likely fail
+      // too, so leave it to the next poll that reaches the gateway.
+      configStale = true;
+      return Promise.resolve();
+    }
     // Re-fetch to reconcile UI with server state after a failed write.
-    return loadConfig().then(renderAll);
+    return loadConfig().then(renderConfig);
   }
 
   function cssEscape(s) {
@@ -1984,14 +2074,21 @@
   // window max is the only cross-bucket latency stat shown).
   var activityRoot = document.getElementById('activity');
 
+  // Until the first good load the panel says it could not load; after it, a
+  // failed load leaves the panel as it is. Resolves to whether the load
+  // succeeded, as do loadDebug and loadVersion.
+  var activityLoaded = false;
+
   function loadActivity() {
     return fetchJSON('/_gateway/activity').then(function (r) {
-      if (!r.ok || !r.body || typeof r.body !== 'object') {
-        renderActivity(null);
-        return;
+      if (!r || !r.ok || !r.body || typeof r.body !== 'object') {
+        if (!activityLoaded) renderActivity(null);
+        return false;
       }
+      activityLoaded = true;
       renderActivity(r.body);
-    }).catch(function () { renderActivity(null); });
+      return true;
+    });
   }
 
   function summarizeSeries(points) {
@@ -2042,7 +2139,7 @@
     if (paths.length === 0) {
       var empty = document.createElement('div');
       empty.className = 'empty';
-      empty.textContent = 'No traffic recorded yet.';
+      empty.textContent = series ? 'No traffic recorded yet.' : 'Could not load recent activity.';
       section.appendChild(empty);
       activityRoot.appendChild(section);
       return;
@@ -2111,16 +2208,22 @@
   // a curl — surfaces here within one poll without extra diffing.
   var debugRoot = document.getElementById('debug');
 
+  var debugLoaded = false;
+
   function loadDebug() {
     return fetchJSON('/_gateway/debug').then(function (r) {
-      if (!r.ok || !r.body || typeof r.body !== 'object') {
-        renderDebug(null);
-        return;
+      if (!r || !r.ok || !r.body || typeof r.body.log_requests !== 'boolean') {
+        if (!debugLoaded) renderDebug(null);
+        return false;
       }
-      renderDebug(!!r.body.log_requests);
-    }).catch(function () { renderDebug(null); });
+      debugLoaded = true;
+      renderDebug(r.body.log_requests);
+      return true;
+    });
   }
 
+  // renderDebug draws the panel. on === null means the state is not known: the
+  // panel then has no switch, since either position would be a claim.
   function renderDebug(on) {
     debugRoot.innerHTML = '';
     var section = document.createElement('section');
@@ -2132,6 +2235,16 @@
     var h2 = document.createElement('h2');
     h2.textContent = 'Request logging';
     row.appendChild(h2);
+
+    if (on === null) {
+      section.appendChild(row);
+      var failed = document.createElement('p');
+      failed.className = 'note';
+      failed.textContent = 'Could not load the request-logging state.';
+      section.appendChild(failed);
+      debugRoot.appendChild(section);
+      return;
+    }
 
     // Same switch control the member table uses; data-state encodes the
     // current state (enabled = logging on), not the click's action.
@@ -2173,8 +2286,7 @@
             renderDebug(!!(r.body && r.body.log_requests));
             return;
           }
-          var err = (r && r.body && r.body.error) || ('status ' + r.status);
-          showBanner('Failed to toggle request logging: ' + err);
+          showActionError(r, 'Failed to toggle request logging');
         });
     });
     row.appendChild(btn);
@@ -2192,54 +2304,89 @@
   }
   // ------------------------------------------------------------------------
 
+  // ---- Connection notice and version (issue #434) -------------------------
+  var offlineNotice = document.getElementById('offline');
+  var upgradeNotice = document.getElementById('upgrade');
+  var upgradeText = document.getElementById('upgrade-text');
+  var versionChip = document.getElementById('version');
+  var lastGoodAt = null;
+
+  document.getElementById('upgrade-reload').addEventListener('click', function () {
+    window.location.reload();
+  });
+
+  // setNotice shows text in a persistent notice, or hides it for ''. It writes
+  // only on change, so a screen reader does not repeat an alert on every poll.
+  function setNotice(box, textEl, text) {
+    if (textEl.textContent !== text) textEl.textContent = text;
+    if (text) box.classList.add('show');
+    else box.classList.remove('show');
+  }
+
+  // showPollResult sets the connection notice from the outcome of each polled
+  // request. A stale config counts as a failure: the pools on screen may be out
+  // of date although every polled endpoint answered.
+  function showPollResult(results) {
+    var succeeded = results.filter(Boolean).length;
+    if (succeeded === results.length && !configStale) {
+      lastGoodAt = new Date();
+      setNotice(offlineNotice, offlineNotice, '');
+      return;
+    }
+    var at = lastGoodAt && formatLocalTime(lastGoodAt);
+    setNotice(offlineNotice, offlineNotice, succeeded === 0
+      ? 'Cannot reach the gateway. ' +
+        (at ? 'Showing data from ' + at + '.' : 'No data loaded yet.')
+      : 'Some data could not be refreshed. ' +
+        (at ? 'Last full update: ' + at + '.' : 'No full update yet.'));
+  }
+
   function tick() {
     Promise.all([
-      loadStatus().then(applyLiveStatus),
+      loadStatus().then(function (statuses) {
+        return Promise.resolve(applyLiveStatus(statuses)).then(function () {
+          return statuses !== null;
+        });
+      }),
       loadActivity(),
-      loadDebug()
-    ]).then(function () {
-      setTimeout(tick, POLL_MS);
-    }).catch(function (e) {
+      loadDebug(),
+      loadVersion()
+    ]).then(showPollResult).catch(function (e) {
       console.error('status poll failed', e);
+    }).then(function () {
       setTimeout(tick, POLL_MS);
     });
   }
 
-  // loadVersion renders the build version stamped at boot into the
-  // header chip next to "Pool Management". The build version is
-  // stamped once at process start and only changes on restart, so a
-  // single fetch per page load is enough — no polling. Any failure
-  // (network, non-2xx, missing/non-string body.version, parse error)
-  // degrades gracefully to the literal "unknown" so the header
-  // never shows empty; this matters on a cold cache where the
-  // boot chain can race the health endpoint.
+  // loadVersion keeps the header chip on the running gateway's version. A tab
+  // can stay open across an upgrade, so when the version differs from the first
+  // one seen, the page offers a reload. It never reloads by itself: that would
+  // discard a half-filled form. A failed read changes nothing, except that the
+  // chip reads "unknown" while no version has ever been read.
+  var pageVersion = '';
+
   function loadVersion() {
-    var el = document.getElementById('version');
-    if (!el) return;
-    fetchJSON('/_gateway/health').then(function (r) {
+    return fetchJSON('/_gateway/health').then(function (r) {
       var v = (r && r.ok && r.body && typeof r.body.version === 'string') ? r.body.version : '';
-      el.textContent = v || 'unknown';
-    }).catch(function () {
-      el.textContent = 'unknown';
+      if (!v) {
+        if (!pageVersion) versionChip.textContent = 'unknown';
+        return false;
+      }
+      if (!pageVersion) pageVersion = v;
+      versionChip.textContent = v;
+      setNotice(upgradeNotice, upgradeText, v === pageVersion ? '' :
+        'The gateway now runs ' + v + '; this page was loaded from ' + pageVersion +
+        '. Reload to get the matching dashboard.');
+      return true;
     });
   }
 
+  // boot starts polling whatever the first config load returned; a failed one
+  // is retried by the poll through configStale.
   function boot() {
-    // Fire-and-forget: loadVersion runs in parallel with the main
-    // boot chain so the header chip fills in even if the rest of
-    // boot later fails through renderEmpty("Failed to reach...").
-    loadVersion();
-    loadConfig()
-      .then(renderAll)
-      .then(loadStatus)
-      .then(applyLiveStatus)
-      .then(loadActivity)
-      .then(loadDebug)
-      .then(tick)
-      .catch(function (e) {
-        console.error('boot failed', e);
-        renderEmpty('Failed to reach the gateway. ' + (e && e.message ? e.message : ''));
-      });
+    loadConfig().then(renderConfig).catch(function (e) {
+      console.error('boot failed', e);
+    }).then(tick);
   }
 
   if (document.readyState === 'loading') {
