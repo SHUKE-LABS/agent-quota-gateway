@@ -140,7 +140,7 @@ func stateWith(_ string) GatewayState {
 // under CI load.
 func waitForFile(t *testing.T, path string) {
 	t.Helper()
-	for i := 0; i < 400; i++ {
+	for i := 0; i < 2000; i++ {
 		if _, err := os.Stat(path); err == nil {
 			return
 		}
@@ -227,12 +227,47 @@ func TestRun_flushesBufferedDirtyOnShutdown(t *testing.T) {
 	}
 }
 
+// TestRun_retriesAfterPathRecovers proves a failed state write lands once the
+// path recovers, with no further MarkDirty (issue #423).
+func TestRun_retriesAfterPathRecovers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "state.json")
+	attempts := 0 // touched only by the Run goroutine
+	p := NewPersister(path, func() GatewayState {
+		// The snapshot is taken just before the write, so creating the parent
+		// here fails the first attempt and lets the retry succeed.
+		if attempts++; attempts == 2 {
+			if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+				t.Error(err)
+			}
+		}
+		return stateWith("")
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { p.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	p.MarkDirty()
+	waitForFile(t, path)
+
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, ok := got.Pools["rt"]; !ok {
+		t.Errorf("recovered state missing rt pool: %+v", got.Pools)
+	}
+}
+
 // TestFlush_atomicAnd0600 proves flush writes at mode 0600 and leaves no
 // leftover temp file after the rename.
 func TestFlush_atomicAnd0600(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	p := NewPersister(path, func() GatewayState { return stateWith("https://flush.example") })
-	p.flush()
+	if err := p.flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
 
 	info, err := os.Stat(path)
 	if err != nil {

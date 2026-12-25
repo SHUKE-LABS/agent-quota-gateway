@@ -182,6 +182,47 @@ func TestWriter_debouncedFlushAndUnsaved(t *testing.T) {
 	<-done
 }
 
+// TestWriter_retriesAfterPathRecovers replays issue #423: a write fails, the
+// path recovers, and the acknowledged change must reach disk with no further
+// mutation to trigger it. The missing parent directory fails the write even
+// when the tests run as root, which a permission bit would not.
+func TestWriter_retriesAfterPathRecovers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "conf", "aqg.json")
+	const want = `{"marker":"new state"}`
+	w := NewWriter(path, func() ([]byte, error) { return []byte(want), nil })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	waitUnsaved := func(v bool) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for w.Unsaved() != v {
+			if time.Now().After(deadline) {
+				t.Fatalf("Unsaved never became %v", v)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	w.MarkDirty()
+	waitUnsaved(true)
+	if err := os.Mkdir(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	waitUnsaved(false)
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("file = %s, want %s", got, want)
+	}
+}
+
 // TestWriter_flushesBufferedDirtyOnShutdown covers the shutdown select race
 // (issue #201): a dirty signal buffered but not yet promoted to pending must
 // still be flushed when ctx.Done() and dirty are simultaneously ready. Losing

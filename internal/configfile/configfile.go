@@ -240,7 +240,8 @@ func legacyBalanceValueIsEnabled(raw json.RawMessage, stringValue bool) bool {
 // Write-failure semantics (issue #198, decision 3): a failed flush does not
 // roll back the in-memory mutation (which already took effect). It logs
 // loudly and sets Unsaved so /_gateway/health and /_gateway/config can
-// surface that on-disk config lags memory until the next successful flush.
+// surface that on-disk config lags memory until the next successful flush,
+// which the debounce loop keeps retrying for with backoff (issue #423).
 //
 // Mode is immutable after NewWriter: it is decided by whether path was
 // non-empty at construction. Surface handlers (issue #246) read Mode to
@@ -402,27 +403,29 @@ func ApplyEnvOnlyBodyField(body map[string]any, st PersistenceState) {
 	}
 }
 
-// flush atomically writes the current config to disk at 0600.
-func (w *Writer) flush() {
+// flush atomically writes the current config to disk at 0600. A returned
+// error makes the debounce loop retry (issue #423).
+func (w *Writer) flush() error {
 	data, err := w.snapFn()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "configfile: marshal: %v\n", err)
 		w.setUnsaved(true)
-		return
+		return err
 	}
 	tmp := w.path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		fmt.Fprintf(os.Stderr, "configfile: write %q: %v\n", tmp, err)
 		w.setUnsaved(true)
-		return
+		return err
 	}
 	if err := os.Rename(tmp, w.path); err != nil {
 		fmt.Fprintf(os.Stderr, "configfile: rename %q -> %q: %v\n", tmp, w.path, err)
 		_ = os.Remove(tmp)
 		w.setUnsaved(true)
-		return
+		return err
 	}
 	w.setUnsaved(false)
+	return nil
 }
 
 func (w *Writer) setUnsaved(v bool) {

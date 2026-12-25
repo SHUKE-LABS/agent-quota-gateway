@@ -92,21 +92,24 @@ func (p *Persister) MarkDirty() { p.flusher.MarkDirty() }
 // during the shutdown grace window is still captured (issue #201).
 func (p *Persister) Run(ctx interface{ Done() <-chan struct{} }) { p.flusher.Run(ctx) }
 
-// flush atomically writes the current state to disk.
-func (p *Persister) flush() {
+// flush atomically writes the current state to disk. A returned error
+// makes the debounce loop retry (issue #423).
+func (p *Persister) flush() error {
 	state := p.snapFn()
 	data, err := json.Marshal(state)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "persist: marshal: %v\n", err)
-		return
+		return err
 	}
 	tmp := p.path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0600); err != nil {
 		fmt.Fprintf(os.Stderr, "persist: write %q: %v\n", tmp, err)
-		return
+		return err
 	}
 	if err := os.Rename(tmp, p.path); err != nil {
 		fmt.Fprintf(os.Stderr, "persist: rename %q -> %q: %v\n", tmp, p.path, err)
 		_ = os.Remove(tmp)
+		return err
 	}
+	return nil
 }
