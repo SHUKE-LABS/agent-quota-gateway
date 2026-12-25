@@ -764,7 +764,7 @@
   // HTTP errors.
   function fetchJSON(url, opts) {
     opts = opts || {};
-    opts.signal = AbortSignal.timeout(opts.method ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS);
+    opts.signal = AbortSignal.timeout((opts.method || 'GET') === 'GET' ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS);
     return fetch(url, opts).then(function (resp) {
       var ct = resp.headers.get('content-type') || '';
       // Only /_gateway/config sets these; harmless (false / empty) elsewhere.
@@ -783,6 +783,33 @@
     }).catch(function (e) {
       console.error('request failed', url, e);
       return null;
+    });
+  }
+
+  // The valid* checks run before a loader changes any state. A 2xx body of the
+  // wrong shape is a failed load: rendering it would throw halfway or show an
+  // empty panel as if that were the answer (issue #434).
+  function isObject(v) {
+    return v !== null && typeof v === 'object' && !Array.isArray(v);
+  }
+
+  // validPools covers the fields /_gateway/config and /_gateway/pool share.
+  // priority is absent from the latter, and from a pool without an order.
+  function validPools(body) {
+    return Array.isArray(body) && body.every(function (view) {
+      return isObject(view) && typeof view.pool === 'string' && view.pool !== '' &&
+        (view.priority === undefined || Array.isArray(view.priority)) &&
+        Array.isArray(view.members) && view.members.every(function (m) {
+          return isObject(m) && typeof m.nick === 'string' && m.nick !== '';
+        });
+    });
+  }
+
+  function validActivity(body) {
+    return isObject(body) && Object.keys(body).every(function (path) {
+      return Array.isArray(body[path]) && body[path].every(function (point) {
+        return isObject(point) && Number.isFinite(point.volume) && Number.isFinite(point.errors);
+      });
     });
   }
 
@@ -1429,7 +1456,7 @@
   // loadConfig resolves to the sanitized views, or to null when the load failed.
   function loadConfig() {
     return fetchJSON('/_gateway/config').then(function (r) {
-      if (!r || !r.ok || !Array.isArray(r.body)) {
+      if (!r || !r.ok || !validPools(r.body)) {
         // Leave the unsaved warning as-is: a failed fetch is not evidence the
         // on-disk flush succeeded, so don't clear a standing warning here.
         configStale = true;
@@ -1451,7 +1478,7 @@
 
   function loadStatus() {
     return fetchJSON('/_gateway/pool').then(function (r) {
-      if (!r || !r.ok || !Array.isArray(r.body)) return null;
+      if (!r || !r.ok || !validPools(r.body)) return null;
       return r.body;
     });
   }
@@ -2081,7 +2108,7 @@
 
   function loadActivity() {
     return fetchJSON('/_gateway/activity').then(function (r) {
-      if (!r || !r.ok || !r.body || typeof r.body !== 'object') {
+      if (!r || !r.ok || !validActivity(r.body)) {
         if (!activityLoaded) renderActivity(null);
         return false;
       }

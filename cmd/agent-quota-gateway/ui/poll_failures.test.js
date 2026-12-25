@@ -211,6 +211,66 @@ test('a due config reload that fails counts as a partial failure', async () => {
   assert.strictEqual(page.panels()[0], pools, 'the pools on screen stay');
 });
 
+// A 2xx answer of the wrong shape is a failed request, whatever part is wrong.
+const BAD_POOLS = [
+  null, {}, 'text', [null], [[]], [{ pool: 'auto' }], [{ pool: 'auto', members: null }],
+  [{ pool: 'auto', members: {} }], [{ pool: 'auto', members: [null] }],
+  [{ pool: 'auto', members: [{ status: 'idle' }] }], [{ members: [] }],
+];
+const MALFORMED = {
+  '/_gateway/config': [...BAD_POOLS, [{ pool: 'auto', priority: 'a,b', members: [] }]],
+  '/_gateway/pool': BAD_POOLS,
+  '/_gateway/activity': [
+    null, [], 'text', { '/v1/messages': null }, { '/v1/messages': {} },
+    { '/v1/messages': [null] }, { '/v1/messages': [{ volume: '7', errors: 0 }] },
+  ],
+  '/_gateway/debug': [null, [], 'text', {}, { log_requests: 'yes' }],
+};
+
+for (const [path, bodies] of Object.entries(MALFORMED)) {
+  test(`${path}: a malformed body keeps the panels and shows the partial notice`, async () => {
+    // Only the failing panel must stay; the others refresh as usual. The pools'
+    // own "updated" stamp still moves when just the config is malformed.
+    const panel = { '/_gateway/activity': 1, '/_gateway/debug': 2 }[path] || 0;
+    const text = (page) => page.panels()[panel].textContent.replace(/updated [\d:]+/g, '');
+    for (const body of bodies) {
+      const label = JSON.stringify(body);
+      const page = await openGoodPage();
+      const good = page.clock();
+      const node = page.panels()[panel];
+      const before = text(page);
+      const saved = page.replies[path];
+      page.replies[path] = reply(200, body);
+      if (path === '/_gateway/config') {
+        // An action without an answer makes a config reload due.
+        page.button('toggle', 'a').click();
+        await settle();
+      }
+      for (let i = 0; i < 2; i++) {
+        await page.poll();
+        assert.equal(page.shown('offline'), `Some data could not be refreshed. Last full update: ${good}.`, label);
+        assert.strictEqual(page.panels()[panel], node, label);
+        assert.equal(text(page), before, label);
+      }
+      page.replies[path] = saved;
+      await page.poll();
+      assert.equal(page.shown('offline'), null, label);
+    }
+  });
+
+  test(`${path}: a malformed first body is not shown as data`, async () => {
+    for (const body of bodies) {
+      const label = JSON.stringify(body);
+      const page = openPage((p) => { p.replies[path] = reply(200, body); });
+      await settle();
+      assert.equal(page.shown('offline'), 'Some data could not be refreshed. No full update yet.', label);
+      if (path === '/_gateway/config') assert.equal(page.ids.pools.textContent, POOLS_FAILED, label);
+      if (path === '/_gateway/activity') assert.ok(page.ids.activity.textContent.endsWith(ACTIVITY_FAILED), label);
+      if (path === '/_gateway/debug') assert.ok(page.ids.debug.textContent.endsWith(DEBUG_FAILED), label);
+    }
+  });
+}
+
 for (const [name, failure] of [['reject', reject], ['return 500', reply(500, null)]]) {
   for (const pools of ['two pools', 'no pools']) {
     test(`first loads that ${name} say so and recover (${pools})`, async () => {
