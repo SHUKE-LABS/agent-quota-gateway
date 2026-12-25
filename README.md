@@ -1391,6 +1391,21 @@ contains no auth and no build step — it inherits the gateway's trust boundary.
 write controls to any client that can reach the port; the network
 ACL/firewall restricting the port is the only gate.
 
+When a poll cannot reach the gateway (every request rejects or returns 5xx),
+the dashboard shows a persistent unreachable notice with the time of its last
+successful update. The member table, activity panel, request-logging panel and
+version chip keep their last known content rather than showing empty or false
+states, and a panel that has never loaded says so; the next successful poll
+clears the notice and refreshes them. If the first `/_gateway/config` load
+fails, the page says the configuration could not be loaded and retries on later
+polls without a page reload. A failed action request (a rejected `fetch`) names
+the failed action in the existing error banner. The version chip is refreshed
+from `/_gateway/health` on every poll: when it changes, the chip updates and
+the page offers a "Reload page" control (it never reloads by itself, so
+in-progress form input is safe). While a re-probe request is running, its
+button is disabled and reads "Re-probing…", then returns to "Reset & re-probe"
+when the request finishes, fails or errors.
+
 At concurrency 1, the available global sticky member reports `serving`; the
 dashboard shows the Workers column only when the live pool response contains
 a worker, and a worker on a non-`serving` member is pending with the title

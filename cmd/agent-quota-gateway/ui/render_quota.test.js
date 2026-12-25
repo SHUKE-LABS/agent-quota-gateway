@@ -224,6 +224,11 @@ context.postJSON = (url, body) => {
 };
 context.refreshAfter = () => Promise.resolve();
 
+const runActionStart = html.indexOf('  function runAction(');
+const runActionEnd = html.indexOf('\n  function movePriority(', runActionStart);
+assert.ok(runActionStart >= 0 && runActionEnd > runActionStart, 'shared action error path exists');
+vm.runInContext(`${html.slice(runActionStart, runActionEnd)}; this.runAction = runAction;`, context);
+
 const reorderStart = html.indexOf('  function movePriority(');
 const reorderEnd = html.indexOf('\n  function editConcurrency(', reorderStart);
 assert.ok(reorderStart >= 0 && reorderEnd > reorderStart, 'reorder handler exists');
@@ -326,6 +331,10 @@ for (const [member, want] of [
   assert.equal(context.showsReprobe(member), want, `reprobe visibility for ${JSON.stringify(member)}`);
 }
 
+const setReprobeStart = html.indexOf('  function setReprobeRunning(');
+const setReprobeEnd = html.indexOf('\n  function reprobeMember(', setReprobeStart);
+assert.ok(setReprobeStart >= 0 && setReprobeEnd > setReprobeStart, 'reprobe running-state helper exists');
+vm.runInContext(`${html.slice(setReprobeStart, setReprobeEnd)}; this.setReprobeRunning = setReprobeRunning;`, context);
 const reprobeStart = html.indexOf('  function reprobeMember(');
 const reprobeEnd = html.indexOf('\n  function addSubscription(', reprobeStart);
 assert.ok(reprobeStart >= 0 && reprobeEnd > reprobeStart, 'reprobe handler exists');
