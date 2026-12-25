@@ -331,6 +331,130 @@ const reprobeEnd = html.indexOf('\n  function addSubscription(', reprobeStart);
 assert.ok(reprobeStart >= 0 && reprobeEnd > reprobeStart, 'reprobe handler exists');
 vm.runInContext(`${html.slice(reprobeStart, reprobeEnd)}; this.reprobeMember = reprobeMember;`, context);
 
+// Poller badge (issue #425): run the real render, merge and live-status
+// functions on a minimal DOM, in a context of their own.
+{
+  class FakeNode {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.parent = null;
+      this.attributes = {};
+      this.className = '';
+      this.textContent = '';
+      this.title = '';
+      this.classList = { contains: (name) => this.className.split(' ').includes(name) };
+    }
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    getAttribute(name) { return name in this.attributes ? this.attributes[name] : null; }
+    addEventListener() {}
+    appendChild(child) { return this.insertBefore(child, null); }
+    insertBefore(child, before) {
+      const at = before ? this.children.indexOf(before) : this.children.length;
+      assert.ok(at >= 0, 'insertBefore reference is a child');
+      this.children.splice(at, 0, child);
+      child.parent = this;
+      return child;
+    }
+    remove() {
+      this.parent.children.splice(this.parent.children.indexOf(this), 1);
+      this.parent = null;
+    }
+    // Matches the last compound of a selector: tag, .class, [attr], [attr="v"].
+    matches(selector) {
+      const last = selector.split(' ').at(-1);
+      const tag = last.match(/^[a-z0-9]+/);
+      if (tag && tag[0] !== this.tag) return false;
+      for (const [, name] of last.matchAll(/\.([\w-]+)/g)) {
+        if (!this.classList.contains(name)) return false;
+      }
+      for (const [, name, value] of last.matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)) {
+        const got = this.getAttribute(name);
+        if (got === null || (value !== undefined && got !== value)) return false;
+      }
+      return true;
+    }
+    querySelectorAll(selector) {
+      return this.children.flatMap((child) =>
+        [...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector)]);
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+
+  const slice = (from, to) => {
+    const a = html.indexOf(from);
+    const b = html.indexOf(to, a);
+    assert.ok(a >= 0 && b > a, `dashboard source contains ${from.trim()}`);
+    return html.slice(a, b);
+  };
+  const root = new FakeNode('main');
+  const ui = {
+    root,
+    document: { createElement: (tag) => new FakeNode(tag) },
+    cssEscape: (value) => value,
+    renderMembers: () => {
+      const table = new FakeNode('table');
+      table.className = 'members';
+      return table;
+    },
+    loadConfig: () => { throw new Error('poller change must not trigger a reconcile'); },
+  };
+  vm.createContext(ui);
+  vm.runInContext([
+    html.slice(start, end),
+    slice('  function pollerState(', '  function sanitizeView('),
+    slice('  function renderSection(', '  // orderedMembers returns'),
+    slice('  function liveRoster(', '  function renderAll('),
+  ].join('\n'), ui);
+
+  const view = (pool) => ({ pool, concurrency: 1, priority: [], members: [] });
+  const live = (pool, poller) => ({ pool, concurrency: 1, members: [], ...(poller && { poller }) });
+  const badgesIn = (node) => node.querySelectorAll('[data-role="poller"]');
+  const at = '2026-01-01T00:00:00Z';
+  const ok = { last_success: at, consecutive_failures: 0, stale: false };
+  const failing = { last_success: at, consecutive_failures: 3, stale: true, last_error: 'quota endpoint unreachable' };
+
+  const section = ui.renderSection(view('zai'));
+  const plain = ui.renderSection(view('claude'));
+  root.appendChild(section);
+  root.appendChild(plain);
+  const apply = (poller) => ui.applyLiveStatus([live('zai', poller), live('claude')]);
+  assert.equal(badgesIn(section).length, 0, 'config view alone has no poller badge');
+
+  for (const [poller, state, label] of [
+    [ok, 'ok', 'poller ok'],
+    [{ last_success: at, consecutive_failures: 0, stale: true }, 'stale', 'poller stale'],
+    [failing, 'failing', 'poller failing (3x)'],
+    [{ last_success: null, consecutive_failures: 2, stale: true }, 'failing', 'poller failing (2x)'],
+    [{ last_success: null, consecutive_failures: 0, stale: true }, 'never', 'never polled'],
+  ]) {
+    apply(null);
+    assert.equal(badgesIn(section).length, 0, 'badge is removed when the poller block disappears');
+    apply(poller);
+    assert.equal(badgesIn(section).length, 1, `${label}: one badge`);
+    const [badge] = badgesIn(section);
+    assert.equal(badge.textContent, label);
+    assert.equal(badge.getAttribute('data-state'), state);
+    assert.ok(badge.classList.contains('poller'), 'badge carries the styled class');
+    assert.equal(badge.title, poller.last_error ? `Last poll error: ${poller.last_error}` : '');
+  }
+
+  apply(failing);
+  const [before] = badgesIn(section);
+  apply(ok);
+  assert.equal(badgesIn(section).length, 1, 'recovery leaves exactly one badge');
+  assert.strictEqual(badgesIn(section)[0], before, 'recovery updates the same badge');
+  assert.equal(before.textContent, 'poller ok');
+  assert.equal(before.getAttribute('data-state'), 'ok');
+  assert.equal(before.title, '', 'recovery clears the old error tooltip');
+  assert.equal(badgesIn(plain).length, 0, 'untracked pool never shows a badge');
+
+  const merged = ui.mergeLiveStatus([view('zai'), view('claude')], [live('zai', failing), live('claude')]);
+  assert.deepEqual(merged[0].poller, failing, 'mergeLiveStatus keeps the poller block');
+  assert.equal(badgesIn(ui.renderSection(merged[0]))[0].textContent, 'poller failing (3x)', 're-render keeps the badge');
+  assert.equal(badgesIn(ui.renderSection(merged[1])).length, 0, 're-render adds no badge to an untracked pool');
+}
+
 (async () => {
   // Let the earlier handlers' pending postJSON().then(refreshAfter) chains
   // settle before the stubs below are swapped in.
