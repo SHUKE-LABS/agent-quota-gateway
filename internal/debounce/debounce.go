@@ -17,27 +17,39 @@ import "time"
 // flush per DefaultDebounce interval.
 const DefaultDebounce = 200 * time.Millisecond
 
+// A failed flush is retried after retryMin, doubling per consecutive failure
+// up to retryMax and resetting on success (issue #423).
+const (
+	retryMin = time.Second
+	retryMax = 60 * time.Second
+)
+
 // Flusher coalesces flush requests with a debounce window. Build with New;
 // call Run in a goroutine sharing the shutdown context and MarkDirty whenever
 // the underlying state changes. When disabled (enabled == false, e.g. an empty
 // output path) MarkDirty is a no-op and Run returns immediately, so the owner
 // is a complete no-op with nothing written to disk.
 type Flusher struct {
-	flush    func()
+	flush    func() error
 	dirty    chan struct{}
 	debounce time.Duration
+	retryMin time.Duration
+	retryMax time.Duration
 	enabled  bool
 }
 
 // New returns a Flusher that invokes flush after the debounce window elapses.
 // flush is called only from the Run goroutine (never from MarkDirty), so it
-// must be safe for concurrent use with the objects it reads. When enabled is
-// false the Flusher is inert.
-func New(enabled bool, debounce time.Duration, flush func()) *Flusher {
+// must be safe for concurrent use with the objects it reads. A non-nil error
+// means nothing was persisted and schedules a retry; reporting it is the
+// owner's job. When enabled is false the Flusher is inert.
+func New(enabled bool, debounce time.Duration, flush func() error) *Flusher {
 	return &Flusher{
 		flush:    flush,
 		dirty:    make(chan struct{}, 1),
 		debounce: debounce,
+		retryMin: retryMin,
+		retryMax: retryMax,
 		enabled:  enabled,
 	}
 }
@@ -60,23 +72,24 @@ func (f *Flusher) MarkDirty() {
 // final flush so any change observed up to context cancellation is persisted.
 // Callers cancel this context only after the HTTP server has drained, so a
 // change acked during the shutdown grace window is still captured (issue #201).
+//
+// A failed flush stays pending and is retried with backoff. Callers have
+// already acked the change and nothing else is guaranteed to mark dirty again,
+// so dropping it would lose the change on restart even after the disk recovers
+// (issue #423). Shutdown makes one attempt whatever its result: exit must not
+// wait on a disk that may never come back.
 func (f *Flusher) Run(ctx interface{ Done() <-chan struct{} }) {
 	if !f.enabled {
 		return
 	}
 	var pending bool
 	var deadline time.Time
+	backoff := f.retryMin
 
 	for {
 		var waitCh <-chan time.Time
 		if pending {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				f.flush()
-				pending = false
-				continue
-			}
-			waitCh = time.After(remaining)
+			waitCh = time.After(time.Until(deadline))
 		}
 
 		select {
@@ -91,17 +104,24 @@ func (f *Flusher) Run(ctx interface{ Done() <-chan struct{} }) {
 			default:
 			}
 			if pending {
-				f.flush()
+				_ = f.flush() // the owner has already logged any failure
 			}
 			return
 		case <-f.dirty:
-			if !pending {
-				deadline = time.Now().Add(f.debounce)
-				pending = true
+			// Only ever pull the deadline in: a burst keeps its first
+			// deadline, while a new change cuts a long retry wait short.
+			if d := time.Now().Add(f.debounce); !pending || d.Before(deadline) {
+				deadline = d
 			}
+			pending = true
 		case <-waitCh:
-			f.flush()
+			if err := f.flush(); err != nil {
+				deadline = time.Now().Add(backoff)
+				backoff = min(backoff*2, f.retryMax)
+				continue
+			}
 			pending = false
+			backoff = f.retryMin
 		}
 	}
 }
