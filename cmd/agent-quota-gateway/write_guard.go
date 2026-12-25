@@ -33,7 +33,7 @@ func writeAllowMiddleware(allow []netip.Prefix, next http.Handler) http.Handler 
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isGatewayWrite(r) && !peerAllowed(allow, r.RemoteAddr) {
-			refuseWrite(w, "this address may not change gateway state (SHARED_WRITE_ALLOW)")
+			refuseWrite(w, http.StatusForbidden, "this address may not change gateway state (SHARED_WRITE_ALLOW)")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -52,7 +52,7 @@ func writeAllowMiddleware(allow []netip.Prefix, next http.Handler) http.Handler 
 func crossOriginMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isGatewayWrite(r) && !sameOriginOrNonBrowser(r) {
-			refuseWrite(w, "cross-origin requests may not change gateway state")
+			refuseWrite(w, http.StatusForbidden, "cross-origin requests may not change gateway state")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -86,11 +86,11 @@ func isGatewayWrite(r *http.Request) bool {
 	return r.Method != http.MethodGet && r.Method != http.MethodHead && isGatewayPath(r.URL.Path)
 }
 
-// refuseWrite answers 403 with the {"error"} body the UI banner and the
+// refuseWrite answers status with the {"error"} body the UI banner and the
 // management CLI read.
-func refuseWrite(w http.ResponseWriter, msg string) {
+func refuseWrite(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusForbidden)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 

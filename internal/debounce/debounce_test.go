@@ -252,3 +252,26 @@ func TestFlusher_newChangeCutsBackoffShort(t *testing.T) {
 		}
 	}
 }
+
+// A change whose shutdown flush failed is saved by the next Run, with no new
+// MarkDirty: an abandoned handoff restarts the loop (issue #431).
+func TestFlusher_failedFinalFlushIsRetriedByNextRun(t *testing.T) {
+	var calls int32
+	saved := make(chan struct{})
+	f := New(true, time.Millisecond, func() error {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			return errors.New("disk full")
+		}
+		close(saved)
+		return nil
+	})
+	f.MarkDirty()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.Run(ctx) // the one shutdown attempt, which fails
+
+	cancel, done := runInBackground(f)
+	defer waitClosed(t, done)
+	defer cancel()
+	waitClosed(t, saved)
+}

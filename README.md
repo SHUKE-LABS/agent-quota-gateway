@@ -1831,6 +1831,43 @@ ssh <host> agent-quota-gateway -version
 ssh <host> journalctl -u agent-quota-gateway -f
 ```
 
+#### Upgrading without cutting streams (SIGHUP)
+
+A restart gives open requests 30 s and refuses new connections meanwhile.
+SIGHUP avoids both (issue #431): the running process starts the binary now on
+disk, hands it the listening socket, and finishes its own open requests for up
+to 10 minutes. It needs a systemd unit with `NotifyAccess=main` and, if
+`RestrictAddressFamilies` is set, `AF_UNIX` in that list. The shipped unit has
+neither yet, so `scripts/deploy.sh` still restarts.
+
+```bash
+sudo install -m 0755 agent-quota-gateway /usr/local/bin/
+sudo systemctl kill --kill-whom=main -s HUP agent-quota-gateway
+```
+
+- **During the handoff** (normally well under a second), a non-GET
+  `/_gateway/*` request gets `503` with `Retry-After: 1`. Changes acknowledged
+  before it are saved first, and the new process loads them.
+- **If the new process exits or is not ready within 30 s**, the old one logs
+  `handoff failed, still serving` with the reason and carries on. The same
+  happens if `aqg.json` is missing or invalid, or a change cannot be saved. A
+  version without this feature also fails this way, so downgrade to one with a
+  restart.
+- **If the new process dies while the old one is finishing**, the old one exits
+  1 at once so that systemd restarts the service.
+- `aqg.json` is read again, so edits made by hand take effect. The environment
+  is not: the new process inherits the old one's. Restart after changing
+  `aqg.env` or the unit.
+- The binary is looked up once, at startup, with symlinks followed. Replace the
+  file itself; pointing a symlink at another version has no effect.
+- The same things are lost as on a restart: runtime changes in env-only mode,
+  the `/_gateway/activity` window, and upgraded (WebSocket) connections, which
+  are not waited for. Quota observations the old process makes after the
+  handoff are lost too; the new one learns them from its next response.
+- Without `$NOTIFY_SOCKET`, which systemd sets because of `NotifyAccess`,
+  SIGHUP ends the process as usual. A gateway started in a terminal therefore
+  still exits when the terminal closes.
+
 The binary accepts only `-version`, `-config <path>`, and `-h`/`-help`
 (single or double dash). Any other argument, including a bare word like
 `version`, exits 2 with usage before binding a port (issue #358).
