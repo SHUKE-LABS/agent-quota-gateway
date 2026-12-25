@@ -439,6 +439,9 @@ existing zero-pool `aqg.json` both boot instead: the service comes up,
 file's warning also names re-seeding `AQG_POOL_*` env vars and restarting
 before adding anything through the API, since env is read only once, the
 very first time `aqg.json` is written, and never again after (issue #198).
+If `AQG_POOL_*` vars are set while an existing zero-pool `aqg.json` is in use,
+the warning names the ignored variables (never their values) and how to
+[re-seed from them](#aqgenv-is-ignored) (issue #422).
 
 In env-only mode (no config file resolved) pools live in the environment and
 the gateway reads no credential from disk (see [Security model](#security-model)).
@@ -1744,7 +1747,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable agent-quota-gateway
 ```
 
-Edit `/etc/agent-quota-gateway/aqg.env` and then enable/restart the service as
+Edit `/etc/agent-quota-gateway/aqg.env` and then start the service as
 described below; `ExecStart=/usr/local/bin/agent-quota-gateway` now points to
 the native Go binary, not the npm launcher.
 
@@ -1763,22 +1766,42 @@ remote installer) to the host, and under `sudo`:
 - creates `/etc/agent-quota-gateway/aqg.env` (`0600 root:root`) from a
   template **only if it does not already exist** — your secrets are never
   overwritten on upgrade,
-- `daemon-reload`, enables, and restarts the service.
+- `daemon-reload` and enables the service,
+- restarts it on an upgrade. **A first install is not started**: the
+  environment is read only on the first start, so `aqg.env` has to be filled
+  in before it (issue #422).
 
-On a fresh install the env file is a template. The service boots even if you
-leave it unfilled — it starts with zero pools and logs a WARNING, reachable
-via `POST /_gateway/pool` or the UI (issue #298) — but the normal path is to
-fill it in before the first start:
+On a fresh install the env file is a template. Fill it in, then start the
+service:
 
 ```bash
 sudo nano /etc/agent-quota-gateway/aqg.env   # set SHARED_LISTEN_ADDR + pools
-sudo systemctl restart agent-quota-gateway
+sudo systemctl start agent-quota-gateway
 ```
+
+The service also boots with the template unfilled: it starts with zero pools,
+logs a WARNING, and pools are then added via `POST /_gateway/pool` or the UI
+(issue #298).
 
 See [`deploy/aqg.env.example`](deploy/aqg.env.example) for the full
 template. `SHARED_LISTEN_ADDR` should be the host's overlay/LAN IP (e.g.
 its Tailscale IP, via `tailscale ip -4`); omit it to run loopback-only
-instead.
+instead. The installer fills it in when the host has a Tailscale IP and
+otherwise leaves it commented out.
+
+<a id="aqgenv-is-ignored"></a>
+**`aqg.env` is ignored?** The service was started before the file was filled
+in, so `aqg.json` already exists and is the only config read. Clients get 403
+`unknown backend selector`, or the service keeps failing to bind an old
+`SHARED_LISTEN_ADDR`. If it is running, you can add the pools through the UI/API.
+Otherwise fix `aqg.env` and re-seed from it. This discards every change made
+through the UI/API:
+
+```bash
+sudo systemctl stop agent-quota-gateway
+sudo rm /var/lib/agent-quota-gateway/aqg.json
+sudo systemctl start agent-quota-gateway
+```
 
 > This file is a systemd `EnvironmentFile`, **not** a shell script. Use
 > bare `KEY=value` lines — **no `export` prefix** (systemd ignores
@@ -1788,7 +1811,8 @@ instead.
 > secrets dump.
 
 **Upgrading** is the same command — `scripts/deploy.sh <host>` again. It
-rebuilds, re-ships, and restarts; the env file is left untouched. Confirm
+rebuilds, re-ships, and restarts; the env file is left untouched (and is not
+recreated if you removed it after the first start). Confirm
 what is running:
 
 ```bash

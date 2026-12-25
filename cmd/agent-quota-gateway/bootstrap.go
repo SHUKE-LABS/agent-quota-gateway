@@ -98,10 +98,15 @@ func resolveConfigAndWarn(configFlag string, logOut io.Writer) (config.Config, *
 // configured (issue #298). Both the first-deploy bootstrap path and an
 // existing empty aqg.json boot instead of aborting; routing then fails
 // closed with 403 unknown selector until a pool exists. Recovery is always
-// via POST /_gateway/pool (or the UI). AQG_POOL_* env re-seeding is only
-// mentioned when freshBootstrap is true: the moment aqg.json exists, env is
-// never consulted again (issue #198), so suggesting env re-seeding against
-// an operator's already-customized empty file would be actively misleading.
+// via POST /_gateway/pool (or the UI).
+//
+// The moment aqg.json exists, env is never consulted again (issue #198). So
+// for an existing file, re-seeding is mentioned only when AQG_POOL_* vars are
+// actually set: that is an operator who filled in aqg.env after the first
+// start and would otherwise see 403s with no hint why (issue #422). The
+// message names those variables but never their values, which are credentials.
+// With none set there is nothing to re-seed from, and suggesting it would be
+// actively misleading.
 func warnIfNoPools(reg *backend.Registry, freshBootstrap bool, configPath string, logOut io.Writer) {
 	if reg == nil || len(reg.PoolNames()) != 0 {
 		return
@@ -109,8 +114,23 @@ func warnIfNoPools(reg *backend.Registry, freshBootstrap bool, configPath string
 	msg := "agent-quota-gateway: WARNING: started with no pools configured — add one via POST /_gateway/pool (or the UI)"
 	if freshBootstrap {
 		msg += fmt.Sprintf("; to seed the first pool from AQG_POOL_* env vars instead, remove %q and restart before adding anything through the API", configPath)
+	} else if ignored := poolEnvNames(); configPath != "" && len(ignored) > 0 {
+		msg += fmt.Sprintf("; ignoring %s from the environment because %q already exists — to seed from the environment instead, remove that file and restart (this discards every change made through the UI/API)", strings.Join(ignored, ", "), configPath)
 	}
 	fmt.Fprintln(logOut, msg)
+}
+
+// poolEnvNames returns the sorted names (never the values) of the AQG_POOL_*
+// variables set in the process environment.
+func poolEnvNames() []string {
+	var names []string
+	for _, kv := range os.Environ() {
+		if name, _, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(name, backend.EnvPrefix) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // warnIfPersistenceDisabled tells config-file operators when an empty

@@ -12,6 +12,10 @@
 # generate aqg.json, then never consults the environment again. This script
 # never overwrites an existing env file, and never touches aqg.json.
 #
+# That one-time read is why a first install is enabled but NOT started (issue
+# #422): starting on the unfilled template would write a zero-pool aqg.json,
+# and everything the operator then put in the env file would be ignored.
+#
 # Legacy state-file operator intent (issue #241): on a subsequent start the
 # gateway reconciles any unmigrated state-file priority_override into aqg.json,
 # then removes the consumed key. Deletion is retried after a crash/write failure;
@@ -21,38 +25,60 @@ set -euo pipefail
 BIN=agent-quota-gateway
 SRC_BIN="${1:?usage: remote-install.sh <binary> <unit>}"
 SRC_UNIT="${2:?usage: remote-install.sh <binary> <unit>}"
+# Prefix for every path this script touches, so scripts/test-remote-install.sh
+# can run it unprivileged. Unset in a real install. Messages print the
+# unprefixed paths.
+ROOT="${AQG_INSTALL_ROOT:-}"
 ENV_DIR=/etc/agent-quota-gateway
 ENV_FILE="${ENV_DIR}/aqg.env"
+LIVE_CONFIG="/var/lib/${BIN}/aqg.json"
 PORT="${AQG_PORT:-9949}"
 
 # install(1) is atomic (write-temp + rename) so an in-flight request never
 # sees a half-written binary; the service is restarted after.
-install -m 0755 "${SRC_BIN}" "/usr/local/bin/${BIN}"
-install -m 0644 "${SRC_UNIT}" "/etc/systemd/system/${BIN}.service"
-install -d -m 0750 "${ENV_DIR}"
+install -m 0755 "${SRC_BIN}" "${ROOT}/usr/local/bin/${BIN}"
+install -m 0644 "${SRC_UNIT}" "${ROOT}/etc/systemd/system/${BIN}.service"
+install -d -m 0750 "${ROOT}${ENV_DIR}"
 
-if [[ ! -e "${ENV_FILE}" ]]; then
+start_now=1
+if [[ ! -e "${ROOT}${ENV_FILE}" && -e "${ROOT}${LIVE_CONFIG}" ]]; then
+	# An upgrade whose env file was removed after the first start, which the
+	# unit file allows. Restart onto the new binary; a new template would only
+	# be ignored.
+	echo ">> ${LIVE_CONFIG} is the live config; not creating ${ENV_FILE}"
+elif [[ ! -e "${ROOT}${ENV_FILE}" ]]; then
+	start_now=0
 	ts_ip="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+	# Never write a made-up address as a live value: it would be saved to
+	# aqg.json and the bind would fail on every restart.
+	if [[ -n "${ts_ip}" ]]; then
+		listen_line="SHARED_LISTEN_ADDR=${ts_ip}:${PORT}"
+	else
+		listen_line="# SHARED_LISTEN_ADDR=<this-host-ip>:${PORT}"
+	fi
 	umask 077
-	cat >"${ENV_FILE}" <<ENV
+	cat >"${ROOT}${ENV_FILE}" <<ENV
 # FIRST-START bootstrap seed only (issue #198). On the first start with no
 # aqg.json, the gateway reads these vars to generate its config file at
-# /var/lib/${BIN}/aqg.json, then never reads the environment again — edit the
-# pools THERE afterwards (or via the UI). Fill in, then: sudo systemctl restart ${BIN}
-# SHARED_LISTEN_ADDR binds this host's Tailscale IP. Omit it for loopback.
-SHARED_LISTEN_ADDR=${ts_ip:-100.64.0.0}:${PORT}
+# ${LIVE_CONFIG}, then never reads the environment again — edit the
+# pools THERE afterwards (or via the UI). Fill in, then: sudo systemctl start ${BIN}
+# SHARED_LISTEN_ADDR binds this host's Tailscale (or other overlay/LAN) IP.
+# Leave it out for loopback only (127.0.0.1:8080).
+${listen_line}
 # AQG_POOL_AUTO_BACKEND_A=sk-ant-oat...
 # AQG_POOL_AUTO_BACKEND_B=sk-ant-oat...
 ENV
-	chmod 0600 "${ENV_FILE}"
-	echo ">> created ${ENV_FILE} (bootstrap seed) — fill in pools, then: sudo systemctl restart ${BIN}"
-	echo "   after first start the live config is /var/lib/${BIN}/aqg.json (edit there / via the UI)"
+	chmod 0600 "${ROOT}${ENV_FILE}"
+	echo ">> created ${ENV_FILE} (bootstrap seed); ${BIN} is NOT started yet"
+	echo "   1. sudo nano ${ENV_FILE}   # set pools and, if wanted, SHARED_LISTEN_ADDR"
+	echo "   2. sudo systemctl start ${BIN}"
+	echo "   after first start the live config is ${LIVE_CONFIG} (edit there / via the UI)"
 else
 	echo ">> kept existing ${ENV_FILE}"
 	# A common footgun: pointing the unit at a sourced shell env file.
 	# systemd's EnvironmentFile is not a shell — it ignores `export `-prefixed
 	# lines (logging their values to the journal) and does not expand $VAR.
-	if grep -qE '^[[:space:]]*export ' "${ENV_FILE}" 2>/dev/null; then
+	if grep -qE '^[[:space:]]*export ' "${ROOT}${ENV_FILE}" 2>/dev/null; then
 		echo ">> WARNING: ${ENV_FILE} contains 'export '-prefixed lines."
 		echo "   systemd will NOT parse them (and logs their values to the journal)."
 		echo "   Use bare KEY=value lines with resolved values; see deploy/aqg.env.example."
@@ -61,8 +87,17 @@ fi
 
 systemctl daemon-reload
 systemctl enable "${BIN}.service" >/dev/null 2>&1 || true
-systemctl restart "${BIN}.service" || true
-
-sleep 1
-systemctl --no-pager --full --lines=0 status "${BIN}.service" || true
-echo ">> installed version: $(/usr/local/bin/${BIN} -version 2>&1 || echo '?')"
+if (( start_now )); then
+	systemctl restart "${BIN}.service" || true
+	sleep 1
+	systemctl --no-pager --full --lines=0 status "${BIN}.service" || true
+	# Only with an env file to re-seed from: without one, removing aqg.json
+	# would just lose the pools.
+	if [[ -e "${ROOT}${ENV_FILE}" ]]; then
+		echo ">> if pools or the address in ${ENV_FILE} are being ignored, ${LIVE_CONFIG}"
+		echo "   already existed. Add pools via the UI/API, or re-seed from ${ENV_FILE}"
+		echo "   (this discards every change made through the UI/API):"
+		echo "   sudo systemctl stop ${BIN} && sudo rm ${LIVE_CONFIG} && sudo systemctl start ${BIN}"
+	fi
+fi
+echo ">> installed version: $("${ROOT}/usr/local/bin/${BIN}" -version 2>&1 || echo '?')"

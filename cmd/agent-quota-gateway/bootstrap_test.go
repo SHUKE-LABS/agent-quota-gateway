@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -222,6 +223,7 @@ func TestWarnIfNoPools_freshBootstrapMentionsEnvRecovery(t *testing.T) {
 }
 
 func TestWarnIfNoPools_existingFileOmitsEnvRecovery(t *testing.T) {
+	scrubPoolEnv(t)
 	reg := specReg(t, map[string]backend.PoolSpec{})
 	var buf bytes.Buffer
 	warnIfNoPools(reg, false, "/var/lib/agent-quota-gateway/aqg.json", &buf)
@@ -230,7 +232,71 @@ func TestWarnIfNoPools_existingFileOmitsEnvRecovery(t *testing.T) {
 		t.Errorf("warning = %q, want it to mention POST /_gateway/pool", got)
 	}
 	if strings.Contains(got, "AQG_POOL_") {
-		t.Errorf("warning = %q, must not suggest env re-seeding once aqg.json already existed", got)
+		t.Errorf("warning = %q, must not suggest env re-seeding with no AQG_POOL_* set", got)
+	}
+}
+
+// TestResolveConfigAndWarn_namesIgnoredPoolEnv replays issue #422: the first
+// start runs on an unfilled env file and writes a zero-pool aqg.json, then the
+// operator fills in the pools and restarts. The second start must name the
+// ignored variables and the way out, without logging a credential.
+func TestResolveConfigAndWarn_namesIgnoredPoolEnv(t *testing.T) {
+	scrubPoolEnv(t)
+	unsetenv(t, "AQG_STATE_FILE")
+	cfgPath := filepath.Join(t.TempDir(), "aqg.json")
+	t.Setenv("AQG_CONFIG", cfgPath)
+	if _, _, _, err := resolveConfigAndWarn("", io.Discard); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+
+	t.Setenv("AQG_POOL_AUTO_BACKEND_B", "test-credential-b")
+	t.Setenv("AQG_POOL_AUTO_BACKEND_A", "test-credential-a")
+	var buf bytes.Buffer
+	_, reg, _, err := resolveConfigAndWarn("", &buf)
+	if err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	if names := reg.PoolNames(); len(names) != 0 {
+		t.Fatalf("registry has pools %v, want none: env must stay ignored", names)
+	}
+	got := buf.String()
+	for _, want := range []string{
+		"AQG_POOL_AUTO_BACKEND_A, AQG_POOL_AUTO_BACKEND_B",
+		"POST /_gateway/pool",
+		cfgPath,
+		"remove that file and restart",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("warning = %q, want it to contain %q", got, want)
+		}
+	}
+	if strings.Contains(got, "test-credential") {
+		t.Errorf("warning = %q, must not contain a credential", got)
+	}
+}
+
+// TestResolveConfigAndWarn_populatedFileIgnoresPoolEnvQuietly: leaving the
+// seed variables in place after a good first start is the documented normal
+// state, so it must not warn.
+func TestResolveConfigAndWarn_populatedFileIgnoresPoolEnvQuietly(t *testing.T) {
+	scrubPoolEnv(t)
+	unsetenv(t, "AQG_STATE_FILE")
+	t.Setenv("AQG_CONFIG", filepath.Join(t.TempDir(), "aqg.json"))
+	t.Setenv("AQG_POOL_AUTO_BACKEND_A", "test-credential-a")
+	if _, _, _, err := resolveConfigAndWarn("", io.Discard); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+
+	var buf bytes.Buffer
+	_, reg, _, err := resolveConfigAndWarn("", &buf)
+	if err != nil {
+		t.Fatalf("second start: %v", err)
+	}
+	if names := reg.PoolNames(); len(names) != 1 {
+		t.Fatalf("registry has pools %v, want one", names)
+	}
+	if got := buf.String(); strings.Contains(got, "no pools configured") || strings.Contains(got, "AQG_POOL_") {
+		t.Errorf("startup log = %q, want no pool warning", got)
 	}
 }
 
