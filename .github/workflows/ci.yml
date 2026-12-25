@@ -53,3 +53,6 @@ jobs:
 
       - name: Release scripts
         run: bash scripts/test-release.sh
+
+      - name: Deploy installer
+        run: bash scripts/test-remote-install.sh
