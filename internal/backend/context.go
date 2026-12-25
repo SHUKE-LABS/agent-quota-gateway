@@ -65,6 +65,22 @@ func WorkerNicknameFromContext(ctx context.Context) (string, bool) {
 	return worker, ok
 }
 
+// modelFamilyKey carries the family of the request's model, so a model-scoped
+// 429 parks the seat for the model that was asked for (issue #435).
+type modelFamilyKey struct{}
+
+// WithModelFamily returns a copy of ctx carrying family.
+func WithModelFamily(ctx context.Context, family string) context.Context {
+	return context.WithValue(ctx, modelFamilyKey{}, family)
+}
+
+// ModelFamilyFromContext returns the family stored by WithModelFamily, or ""
+// when the request's model was not read or not recognised.
+func ModelFamilyFromContext(ctx context.Context) string {
+	family, _ := ctx.Value(modelFamilyKey{}).(string)
+	return family
+}
+
 // reachedPoolKey is the context slot for the "did this request name a valid
 // pool?" marker. It is separate from ctxKey so the two never collide.
 type reachedPoolKey struct{}

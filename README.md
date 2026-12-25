@@ -208,11 +208,17 @@ method and path to the selected upstream (Anthropic clients use
 `/v1/messages`; OpenAI-compatible clients use `/responses` or
 `/v1/responses`), preserving streaming and headers. Request and response
 payloads are opaque to the gateway: it performs no body inspection,
-translation, or provider detection. The one exception is the event type
-(and a failure's error code) at the head of a ChatGPT-Codex `/responses`
-stream, peeked before any header is sent to absorb an in-stream capacity
-failure (issue #345). For multiple machines that share one set of pool
-credentials, an opt-in
+translation, or provider detection, with two exceptions:
+
+- The event type (and a failure's error code) at the head of a ChatGPT-Codex
+  `/responses` stream, peeked before any header is sent to absorb an in-stream
+  capacity failure (issue #345).
+- The top-level `model` of a `POST /v1/messages` JSON body of up to 128 MiB, in
+  a pool with an enabled native Anthropic member. It routes around a
+  [model-scoped limit](#model-scoped-limits) (issue #435). The body still goes
+  upstream byte for byte.
+
+For multiple machines that share one set of pool credentials, an opt-in
 [shared mode](#shared-mode-over-tailscale) binds a non-loopback overlay/IP
 address (Tailscale, an OpenVPN overlay, or any address a fleet's own
 network trusts) so they ride one authoritative instance.
@@ -287,8 +293,8 @@ contract from nick, token prefix, hostname, or request body.
 
 Out of scope:
 
-- Protocol detection, request/response body inspection, and protocol
-  translation.
+- Protocol detection, request/response body inspection beyond the two
+  exceptions in [What it is](#what-it-is), and protocol translation.
 - Quota-watermark or concurrency-aware load spreading. A pool fails off a
   member on a real `429`, or once the quota store reports its window
   **blocking** — a `rejected` status for an Anthropic backend, or (for a
@@ -690,10 +696,11 @@ sorted default, explicit priority declarations, and recovery timing.
 ### What the client sees on an upstream 429, native Anthropic 529, or Codex capacity overload
 
 On a `429` from the current member the gateway does **not** forward the
-`429`. Anthropic's `429` is a pre-stream rejection, so the gateway handles
-it on the response side — no request body is buffered; the *client* replays
-its own body. A native Anthropic `529` capacity overload follows a separate
-same-member path. The `503` flavours the gateway can emit, each with its
+`429`, except when [no member can serve the requested
+model](#model-scoped-limits). Anthropic's `429` is a pre-stream rejection, so
+the gateway handles it on the response side and never resends a request; the
+*client* replays its own body. A native Anthropic `529` capacity overload
+follows a separate same-member path. The `503` flavours the gateway can emit, each with its
 own body and `Retry-After`, are summarised below — bodies are deliberately
 distinct where the response paths take different actions (issue #245).
 
@@ -703,6 +710,7 @@ distinct where the response paths take different actions (issue #245).
 | **Pool dry** — every member is exhausted; the sticky pointer is pre-pointed at the soonest-resetting member | `{"error":"all backends rate-limited"}` | precise wait until the soonest member resets (or a conservative 5-hour window) | the soonest-resetting member |
 | **Z.ai/Zhipu throttle absorbed** (issue #153 / #316 / #249) — proxy `429` is a transient `1302` concurrency throttle when no fresh full eligible window is present and the pool's poller is not stale | `{"error":"backend throttled; same member"}` | `3` (fixed; longer than the switch hint so a single-member z.ai pool's retry lets the concurrency window free up) | the same member |
 | **Anthropic per-minute rate-limit back-off** (issue #191) — transient RPM/ITPM/OTPM throttle, clears in seconds | `{"error":"backend throttled; same member"}` | upstream `retry-after` clamped to `[1, 3]` s, defaulting to `3` | the same member |
+| **Model-scoped switch** (issue #435) — the member is out for the requested model only, and another member can serve it; the sticky pointer does not move | `{"error":"backend switching; retry"}` | `1` (fixed) | another member, for that model only |
 | **Native Anthropic overload** (issue #258) — upstream `529` capacity wobble, not quota exhaustion | `{"error":"backend throttled; same member"}` | `60` (fixed) | the same member |
 | **Codex capacity overload** (issue #345) — `chatgpt.com` answers `200` and the stream fails with `server_is_overloaded` ("Selected model is at capacity") before any output | `{"error":"backend throttled; same member"}` | `30` (fixed) | the same member |
 
@@ -838,6 +846,42 @@ Each switch is logged server-side as one line — `auto[auto]: a -> b (a hit
 429)`, prefixed with the pool name — naming members only, never
 credentials or the rejected selector value.
 
+#### Model-scoped limits
+
+Anthropic can reject one model family on a seat whose 5-hour and 7-day windows
+still allow traffic (issue #435). The `429` then names a scoped claim, such as
+`seven_day_overage_included`, and may carry a scoped window, such as
+`anthropic-ratelimit-unified-7d_oi-*`. The other models keep working on that
+seat.
+
+The gateway parks the seat **for that family only**. Later requests for the
+family go to the first available member in effective order that is not parked
+for it. The sticky pointer, worker assignments, and requests for other models
+do not change.
+
+- **Family.** The first alphabetic word after `claude-` in the request's
+  `model`: `claude-fable-5-1` is `fable`, `claude-3-5-sonnet-20241022` is
+  `sonnet`. Any other name is its own family.
+- **Classification.** Native `api.anthropic.com` members only. The unified
+  status must be `rejected`, and the scoped window or claim must be the reason.
+  If the 5-hour or 7-day window rejects too, the whole seat is also parked,
+  until that window's own reset. A `429` that merely reports a scoped window is
+  still a throttle.
+- **End of the park.** The latest reset among the rejected scoped windows, else
+  `unified-reset`, else 5 hours. A missing or past reset is not used. A
+  successful response for the family or `POST /_gateway/clear` ends it early. A
+  re-probe does not: its Haiku request proves nothing about another family.
+- **Scope.** The park is stored under the nick, so every pool that holds the
+  seat sees it.
+- **No member left.** When every available member is out for the family, the
+  client receives the upstream `429` with its rate-limit headers. A retry would
+  not help, and the client can switch models. Such a request goes to the member
+  whose family park ends first.
+
+A body that is missing, not JSON, without a top-level `model`, or over 128 MiB
+has no family. It is forwarded unchanged and routed as if this feature did not
+exist.
+
 ### Reading a pool's quota
 
 `GET /_gateway/quota?backend=<pool>` returns the active member's snapshot
@@ -916,14 +960,17 @@ list of all serving members.
 `exhausted_until` is an RFC 3339 timestamp when `status == "exhausted"`,
 `null` otherwise. `snapshot` is the same `quota.Snapshot` object
 `/_gateway/quota` returns, or `null` when no snapshot has been recorded
-for that member yet.
+for that member yet. Its `unified_scoped` and `model_parks` fields show
+[model-scoped limits](#model-scoped-limits). A member out for one family keeps
+its normal `status` and `parked: false`, because it still serves other models.
 
 **`parked`** is `true` only when a recorded failed-response or credential park
 is currently holding the member out of rotation (present, reset not yet elapsed,
 and not reconciled away by a fresh healthy store snapshot). It is the precise gate for the per-nick
 "clear park" escape hatch — distinct from `status: "exhausted"`, which also
 covers a status-bearing rejected store window that clearing a recorded park cannot move. The UI
-shows the "Clear park" button only on a member with `parked: true`, and the
+shows the "Clear park" button only on a member with `parked: true` or a live
+entry in `model_parks`, and the
 "Reset & re-probe" button on every enabled member that is `parked: true` or
 `status: "exhausted"` (see [Re-probing a member](#re-probing-a-member)).
 
@@ -1292,8 +1339,10 @@ curl -X POST 'http://127.0.0.1:8080/_gateway/clear?pool=auto'          # one poo
 curl -X POST 'http://127.0.0.1:8080/_gateway/clear?pool=auto&nick=a'   # one member
 ```
 
-It clears the recorded park. A full statusless snapshot alone does not recreate
-it; a later non-success upstream response can park the member again when a
+It clears the recorded park, including the member's
+[model-scoped parks](#model-scoped-limits). Those are stored under the nick, so
+clearing them frees the seat in every pool that holds it. A full statusless
+snapshot alone does not recreate it; a later non-success upstream response can park the member again when a
 fresh eligible window is still at the cap. The per-nick form responds
 `{"pool","nick","cleared":<bool>}` where `cleared` reports whether a park was actually
 present; an unknown pool returns `404 {"error":"pool not found"}`, and a `nick`
@@ -1380,7 +1429,7 @@ browser to view every pool, its priority order, the global sticky target, and
 each member's live status (`serving` / `exhausted` / `disabled` / `idle`), and to
 reorder priority, toggle enable/disable, or **clear a single member's live-429
 park**. The per-member "Clear park" button appears only on a member the gateway
-currently reports `parked: true`; clicking it confirms (it overrides the
+currently reports `parked: true` or out for a model family; clicking it confirms (it overrides the
 gateway's own judgment), clears that one nick, and re-fetches the view. A
 "Delete pool" control appears in a pool's header only once that pool is empty
 (no members): it calls `DELETE /_gateway/pool/{name}`, confirms, and refreshes
@@ -1507,7 +1556,10 @@ that section for the changed model.) The guarantees that follow:
   one pool's credential can never be sent to another pool's host.
 - Unknown or missing selectors fail closed with `403` before any upstream
   round-trip. There is no silent fallback.
-- Request and response bodies are not logged, persisted, or inspected. The
+- Request and response bodies are not logged or persisted, and they are not
+  inspected beyond the two exceptions in [What it is](#what-it-is). Of the
+  request's `model`, only the family of a rejected request is kept: it is stored
+  with the quota snapshot and shown on the dashboard, and never logged. The
   logging middleware records only `method`, `path`, `status`, `duration`,
   a request ID, and which side broke an aborted response.
 - Credentials live in memory and, when a config file is in use, in the
@@ -1533,7 +1585,7 @@ that section for the changed model.) The guarantees that follow:
   endpoints, plus the Codex weekly hello to an eligible member's own
   `chatgpt.com` upstream. Each uses that member's credential (or Volcengine's
   IAM key pair). The hello carries only its fixed gateway-created JSON body;
-  client request and response bodies remain opaque.
+  it reads nothing from client request or response bodies.
 - The listen address is loopback-only by default. `config.validate`
   rejects `0.0.0.0`, and unresolvable names so a misconfigured deployment
   fails closed at startup. The one sanctioned way off loopback is
@@ -2020,6 +2072,23 @@ fields are absolute upstream timestamps (decoded from Unix-seconds headers
 into RFC 3339). A utilization of `0` means a window is untouched (full
 quota); a missing utilization field means the last response did not
 advertise that window.
+
+Two more fields appear only on a seat with a
+[model-scoped limit](#model-scoped-limits):
+
+```json
+{
+  "unified_scoped": {
+    "7d_oi": { "status": "rejected", "utilization": 1, "reset": "2026-06-18T09:00:00Z" }
+  },
+  "model_parks": { "fable": "2026-06-18T09:00:00Z" }
+}
+```
+
+`unified_scoped` holds the `5h_*` and `7d_*` windows the upstream reports, under
+the name used in the header. If the rejection carried no such header, its claim
+is the name. `model_parks` maps each model family the seat is out for to the end
+of its park. Elapsed entries are dropped.
 
 `org_id` is the Anthropic organization that owns the account behind the
 snapshot, copied verbatim from the `anthropic-organization-id` response

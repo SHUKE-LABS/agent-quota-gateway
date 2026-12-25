@@ -39,10 +39,10 @@ import (
 const defaultBackendKey = "default"
 
 // hasQuotaWindow reports whether snap carries at least one quota-window
-// field: 5h/7d status / utilization / reset, the legacy unified-status
-// fields, or overage metadata. It deliberately excludes OrgID — that
-// field is metadata only, and a Put on an org-id-only response would
-// wipe the previously-cached 5h/7d resets to nil, causing the UI to
+// field: 5h/7d status / utilization / reset, a model-scoped window (issue
+// #435), the legacy unified-status fields, or overage metadata. It
+// deliberately excludes OrgID — that field is metadata only, and a Put on an
+// org-id-only response would wipe the previously-cached 5h/7d resets to nil, causing the UI to
 // flash the reset cells to "-" until the next quota-bearing response
 // (issue #121). Distinct from Snapshot.HasData, whose contract is
 // "any upstream-derived signal" and whose other callers (poolStatus,
@@ -53,11 +53,13 @@ func hasQuotaWindow(s quota.Snapshot) bool {
 		s.UnifiedRepresentativeClaim != "" ||
 		s.Unified5hStatus != "" || s.Unified5hUtilization != nil || s.Unified5hReset != nil ||
 		s.Unified7dStatus != "" || s.Unified7dUtilization != nil || s.Unified7dReset != nil ||
+		len(s.UnifiedScoped) > 0 ||
 		s.UnifiedFallbackPercentage != nil ||
 		s.UnifiedOverageStatus != "" || s.UnifiedOverageDisabledReason != ""
 	// The x-codex-* window-minutes fields (issue #304) are duration
 	// metadata, not window state: like OrgID they do not admit a snapshot
-	// here — admission still requires a utilization/reset field.
+	// here — admission still requires a utilization/reset field. ModelParks is
+	// left out too: it is the router's own record, never part of a response.
 }
 
 // quotaObserver builds the per-response snapshot extractor run() wires into
