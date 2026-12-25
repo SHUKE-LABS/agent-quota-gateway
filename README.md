@@ -1778,9 +1778,9 @@ remote installer) to the host, and under `sudo`:
   template **only if it does not already exist** — your secrets are never
   overwritten on upgrade,
 - `daemon-reload` and enables the service,
-- restarts it on an upgrade. **A first install is not started**: the
-  environment is read only on the first start, so `aqg.env` has to be filled
-  in before it (issue #422).
+- on an upgrade, reloads or restarts it (see **Upgrading** below). **A first
+  install is not started**: the environment is read only on the first start, so
+  `aqg.env` has to be filled in before it (issue #422).
 
 On a fresh install the env file is a template. Fill it in, then start the
 service:
@@ -1822,9 +1822,20 @@ sudo systemctl start agent-quota-gateway
 > secrets dump.
 
 **Upgrading** is the same command — `scripts/deploy.sh <host>` again. It
-rebuilds, re-ships, and restarts; the env file is left untouched (and is not
-recreated if you removed it after the first start). Confirm
-what is running:
+rebuilds, re-ships, and moves the service to the new binary; the env file is
+left untouched (and is not recreated if you removed it after the first start).
+
+- **It reloads**, which gives open streams 10 minutes to finish, when the
+  service is running and the installed unit is identical to the new one and has
+  `ExecReload`. It then waits up to 35 s for the new process to take over. If that does not happen, the
+  script exits non-zero and does not restart: the old version is still serving.
+  The new binary is on disk by then, so the next restart will start it.
+- **It restarts** in every other case: the unit has changed, or the service is
+  not running. The first upgrade onto a unit with `ExecReload` is therefore a
+  restart.
+
+`systemctl restart` still cuts every stream that needs more than 30 s to
+finish. Confirm what is running:
 
 ```bash
 ssh <host> agent-quota-gateway -version
@@ -1836,14 +1847,19 @@ ssh <host> journalctl -u agent-quota-gateway -f
 A restart gives open requests 30 s and refuses new connections meanwhile.
 SIGHUP avoids both (issue #431): the running process starts the binary now on
 disk, hands it the listening socket, and finishes its own open requests for up
-to 10 minutes. It needs a systemd unit with `NotifyAccess=main` and, if
-`RestrictAddressFamilies` is set, `AF_UNIX` in that list. The shipped unit has
-neither yet, so `scripts/deploy.sh` still restarts.
+to 10 minutes. The shipped unit sends it on `systemctl reload`. A unit of your
+own needs `NotifyAccess=main`, `ExecReload=/bin/kill -HUP $MAINPID` and, if
+`RestrictAddressFamilies` is set, `AF_UNIX` in that list. Restart once after
+installing such a unit: a process started without it is ended by the signal. To
+upgrade by hand from then on:
 
 ```bash
 sudo install -m 0755 agent-quota-gateway /usr/local/bin/
-sudo systemctl kill --kill-whom=main -s HUP agent-quota-gateway
+sudo systemctl reload agent-quota-gateway
 ```
+
+`systemctl reload` returns before the handoff ends. It is done once
+`systemctl show -p MainPID agent-quota-gateway` prints a new PID.
 
 - **During the handoff** (normally well under a second), a non-GET
   `/_gateway/*` request gets `503` with `Retry-After: 1`. Changes acknowledged
@@ -1876,7 +1892,7 @@ The binary accepts only `-version`, `-config <path>`, and `-h`/`-help`
 
 The unit runs under `DynamicUser=yes` with a strict hardening profile
 (`ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, no new privileges,
-IP sockets only). The env file is read by the systemd manager and the
+IP and Unix sockets only). The env file is read by the systemd manager and the
 values are injected into the process, so the ephemeral service account
 never reads the credential file directly. `Restart=always` covers the boot
 race where the Tailscale interface IP is not assigned yet — the bind

@@ -75,7 +75,7 @@ ssh "${HOST}" "
 
 echo ">> done. First-start bootstrap seed: /etc/agent-quota-gateway/aqg.env (${HOST})"
 echo "         Live config after first start: /var/lib/agent-quota-gateway/aqg.json"
-echo "   first install only (an upgrade has already restarted): the service is not started"
+echo "   first install only (an upgrade is already running): the service is not started"
 echo "           yet. On ${HOST}, edit aqg.env, then:"
 echo "           sudo systemctl start agent-quota-gateway"
 echo "   aqg.env ignored? aqg.json already existed. Add pools via the UI/API, or re-seed"
