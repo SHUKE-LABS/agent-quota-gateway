@@ -1393,6 +1393,18 @@ contains no auth and no build step — it inherits the gateway's trust boundary.
 write controls to any client that can reach the port; the network
 ACL/firewall restricting the port is the only gate.
 
+The page polls every 3 seconds. When the gateway does not answer, a notice says
+so and gives the time of the last good update; the pools, activity and
+request-logging panels keep their last known content until a poll succeeds
+again. If only part of a poll fails, the notice says that some data could not be
+refreshed. An action that gets no answer shows an error naming it; it may still
+have been applied, so the next successful poll reloads the configuration.
+
+The version in the header follows the running gateway. When it differs from the
+version the page was loaded from, for example after an upgrade, the page offers
+a **Reload page** button. It never reloads by itself, so a half-filled form is
+not lost.
+
 At concurrency 1, the available global sticky member reports `serving`; the
 dashboard shows the Workers column only when the live pool response contains
 a worker, and a worker on a non-`serving` member is pending with the title

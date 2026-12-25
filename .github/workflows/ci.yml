@@ -48,6 +48,9 @@ jobs:
       - name: Dashboard quota rendering
         run: node cmd/agent-quota-gateway/ui/render_quota.test.js
 
+      - name: Dashboard request failures
+        run: node cmd/agent-quota-gateway/ui/poll_failures.test.js
+
       - name: npm launcher
         run: node packaging/npm/agent-quota-gateway.test.js
 
