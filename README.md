@@ -1853,8 +1853,10 @@ sudo systemctl kill --kill-whom=main -s HUP agent-quota-gateway
   happens if `aqg.json` is missing or invalid, or a change cannot be saved. A
   version without this feature also fails this way, so downgrade to one with a
   restart.
-- **If the new process dies while the old one is finishing**, the old one exits
-  1 at once so that systemd restarts the service.
+- **If the new process ends while the old one is finishing**, even by a `kill`
+  that it obeys cleanly, the old one exits 1 at once so that systemd restarts
+  the service. Until then nothing would accept connections. Stopping the
+  service, or a second upgrade, does not trigger this.
 - `aqg.json` is read again, so edits made by hand take effect. The environment
   is not: the new process inherits the old one's. Restart after changing
   `aqg.env` or the unit.

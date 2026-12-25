@@ -302,9 +302,10 @@ func (s *successor) kill() {
 
 // drainAfterHandoff stops accepting and finishes the open requests.
 //
-// It fails at once if the new process dies. systemd does not notice the death
-// of a main process that is not its own child while this one still runs, so
-// exiting is what makes it restart the service.
+// It fails at once if the new process exits, even with status 0, as it does
+// after a SIGTERM sent to it alone. Nothing accepts connections then, and
+// systemd does not notice the end of a main process that is not its own child
+// while this one still runs: exiting is what makes it restart the service.
 func drainAfterHandoff(ctx context.Context, srv *http.Server, next *successor) error {
 	drainCtx, cancel := context.WithTimeout(context.Background(), mustDuration(handoffDrainLimit))
 	defer cancel()

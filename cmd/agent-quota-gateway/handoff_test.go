@@ -334,20 +334,59 @@ func TestHandoff(t *testing.T) {
 		g.waitVersion("v-new")
 	})
 
-	run("SIGTERM during the drain", func(t *testing.T) {
+	// systemd restarts the service only once the old process has ended too, so
+	// a clean exit counts as a death: until then nothing accepts connections.
+	run("exits 1 if only the new process is stopped during the drain", func(t *testing.T) {
 		g := startGateway(t, oldBin, true)
 		g.install(newBin)
 		g.openStream()
 		g.signal(syscall.SIGHUP)
-		g.waitMainPID()
+		pid := g.waitMainPID()
 		g.waitLog("finishing open requests")
-		start := time.Now()
-		g.signal(syscall.SIGTERM)
-		g.waitExit(1)
-		if d := time.Since(start); d < testGrace {
-			t.Errorf("exited after %s, want the %s grace period", d, testGrace)
+		g.waitVersion("v-new")
+		if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+			t.Fatal(err)
 		}
+		g.waitExit(1)
+		g.waitLog("died: exit status 0")
 	})
+
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		run(sig.String()+" during the drain cuts requests after the grace period", func(t *testing.T) {
+			g := startGateway(t, oldBin, true)
+			g.install(newBin)
+			g.openStream()
+			g.signal(syscall.SIGHUP)
+			g.waitMainPID()
+			g.waitLog("finishing open requests")
+			start := time.Now()
+			g.signal(sig)
+			g.waitExit(1)
+			if d := time.Since(start); d < testGrace {
+				t.Errorf("exited after %s, want the %s grace period", d, testGrace)
+			}
+		})
+
+		// Stopping the service signals both processes.
+		run(sig.String()+" to both processes during the drain", func(t *testing.T) {
+			g := startGateway(t, oldBin, true)
+			g.install(newBin)
+			stream := g.openStream()
+			g.signal(syscall.SIGHUP)
+			pid := g.waitMainPID()
+			g.waitLog("finishing open requests")
+			g.waitVersion("v-new")
+			if err := syscall.Kill(pid, sig); err != nil {
+				t.Fatal(err)
+			}
+			g.signal(sig)
+			g.waitFor("the new process to exit", func() bool { return syscall.Kill(pid, 0) != nil })
+			time.Sleep(200 * time.Millisecond)
+			g.assertRunning()
+			stream.finish()
+			g.waitExit(0)
+		})
+	}
 
 	run("SIGTERM before the new process is ready", func(t *testing.T) {
 		g := startGateway(t, oldBin, true)
