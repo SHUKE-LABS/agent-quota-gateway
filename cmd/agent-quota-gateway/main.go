@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -181,6 +182,11 @@ func cliWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, star
 }
 
 func run(configFlag string) error {
+	// Non-nil when a running gateway started this process to take over from it
+	// (issue #431). Until takeOver returns below, such a process must neither
+	// accept a connection nor write aqg.json or the state file.
+	inherited := inheritHandoff()
+
 	// Resolve the config source (issue #198): env-only local dev (no config
 	// file), an existing aqg.json (env ignored), or first-deploy bootstrap
 	// (generate aqg.json from env + legacy state, then read it). configPath is
@@ -188,7 +194,11 @@ func run(configFlag string) error {
 	// resolveConfigAndWarn also runs the persistence (issue #246) and
 	// zero-pool (issue #298) startup warnings, in the exact sequence run()
 	// needs — kept in bootstrap.go so it's testable without an HTTP listener.
-	cfg, registry, configPath, err := resolveConfigAndWarn(configFlag, os.Stderr)
+	resolve := resolveConfigAndWarn
+	if inherited != nil {
+		resolve = inherited.loadConfig
+	}
+	cfg, registry, configPath, err := resolve(configFlag, os.Stderr)
 	if err != nil {
 		return err
 	}
@@ -390,8 +400,10 @@ func run(configFlag string) error {
 	// cross-origin (issue #405) and SHARED_WRITE_ALLOW (issue #349) — wrap the
 	// mux directly: inside the namespace strip so a namespaced /_gateway write
 	// is still caught, and inside logging so a denied write is logged with its
-	// 403.
-	handler := backend.WorkerNamespaceMiddleware(reqlog.Middleware(logging.Middleware(activity.Middleware(activityStore, crossOriginMiddleware(writeAllowMiddleware(cfg.SharedWriteAllow, mux))))))
+	// 403. The handoff gate sits inside both, so a write they refuse stays a
+	// 403 and never holds up a handoff.
+	gate := &adminGate{}
+	handler := backend.WorkerNamespaceMiddleware(reqlog.Middleware(logging.Middleware(activity.Middleware(activityStore, crossOriginMiddleware(writeAllowMiddleware(cfg.SharedWriteAllow, gate.middleware(mux)))))))
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -405,6 +417,32 @@ func run(configFlag string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// SIGHUP hands the listener to the binary now on disk (issue #431), but
+	// only under a service manager that can follow the new PID. Closing a
+	// terminal also sends SIGHUP, and a gateway started by hand must still end
+	// then. A nil channel never fires.
+	var hup chan os.Signal
+	notifySocket := os.Getenv("NOTIFY_SOCKET")
+	exe, exeErr := os.Executable()
+	if notifySocket != "" {
+		if exeErr != nil {
+			fmt.Fprintf(os.Stderr, "agent-quota-gateway: SIGHUP handoff disabled: %v\n", exeErr)
+		} else {
+			hup = make(chan os.Signal, 1)
+			signal.Notify(hup, syscall.SIGHUP)
+		}
+	}
+
+	var ln net.Listener
+	if inherited != nil {
+		ln, err = inherited.takeOver(cfg.ListenAddr)
+	} else {
+		ln, err = net.Listen("tcp", cfg.ListenAddr)
+	}
+	if err != nil {
+		return err
+	}
+
 	// The persister and config writer run on their own context, cancelled
 	// only AFTER the HTTP server has drained (see the shutdown block below),
 	// not on the signal. A mutation can complete during the 30s grace window
@@ -414,20 +452,19 @@ func run(configFlag string) error {
 	// losing operator intent — and any runtime-added credential — on the next
 	// boot (issue #201). Draining the server first guarantees no mutation
 	// outlives its writer.
-	writersCtx, cancelWriters := context.WithCancel(context.Background())
+	//
+	// A handoff stops them before the new process starts and never starts them
+	// again once it succeeds, so the two processes never write the same file.
+	writers := &fileWriters{state: statePersister, config: configWriter}
+	writers.start()
 	// defer covers the early errCh return path below; the shutdown path calls
-	// cancelWriters() explicitly and then waits for the final flush.
-	defer cancelWriters()
-	var writersWG sync.WaitGroup
-	writersWG.Add(2)
+	// cancel explicitly and then waits for the final flush.
+	defer func() { writers.cancel() }()
 
-	// The persister coalesces state mutations and writes them atomically to
-	// the state file.
-	go func() { defer writersWG.Done(); statePersister.Run(writersCtx) }()
-
-	// The config writer flushes operator mutations to aqg.json. No-op in
-	// env-only mode (empty config path).
-	go func() { defer writersWG.Done(); configWriter.Run(writersCtx) }()
+	// The background loops below stop on shutdown, and also when a handoff
+	// succeeds: from then on the new process polls and probes.
+	loopsCtx, stopLoops := context.WithCancel(ctx)
+	defer stopLoops()
 
 	// The poller fills the quota store for backends that never emit
 	// Anthropic rate-limit headers (Z.ai / ZhipuAI, MiniMaxi) by polling
@@ -437,14 +474,14 @@ func run(configFlag string) error {
 	// qp is constructed earlier in this function so the pool/quota/health
 	// handlers can attach per-pool poller liveness to their responses
 	// (issue #247).
-	go qp.Run(ctx)
-	go hello.Run(ctx)
+	go qp.Run(loopsCtx)
+	go hello.Run(loopsCtx)
 
 	// The preemptor returns a pool to a higher-ranked member once that member's
 	// quota window resets, using either the declared order or sorted nick default.
 	// It shares the shutdown context.
 	pre := auto.NewPreemptor(pools, store, 0, nil, nil)
-	go pre.Run(ctx)
+	go pre.Run(loopsCtx)
 
 	// The recovery loop re-checks parked non-active members on a bounded
 	// cadence (issue #242). It fills the gap left by tryRecoverParked
@@ -456,11 +493,11 @@ func run(configFlag string) error {
 	// controller has a parked non-active member, so a healthy pool pays no
 	// extra probe traffic. It shares the shutdown context.
 	rec := auto.NewRecovery(pools, 0, nil)
-	go rec.Run(ctx)
+	go rec.Run(loopsCtx)
 
 	errCh := make(chan error, 1)
 	go func() {
-		err := srv.ListenAndServe()
+		err := srv.Serve(ln)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 			return
@@ -480,18 +517,51 @@ func run(configFlag string) error {
 	}
 	fmt.Fprintf(os.Stderr, "agent-quota-gateway %s listening on %s; default upstream %s; pools %s\n", version, cfg.ListenAddr, cfg.AnthropicBaseURL, strings.Join(registry.PoolNames(), ", "))
 
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		fmt.Fprintln(os.Stderr, "agent-quota-gateway shutting down")
+	h := &handoff{
+		exe:          exe,
+		notifySocket: notifySocket,
+		configPath:   configPath,
+		listener:     ln,
+		gate:         gate,
+		writers:      writers,
+	}
+	for serving := true; serving; {
+		select {
+		case err := <-errCh:
+			return err
+		case <-ctx.Done():
+			fmt.Fprintln(os.Stderr, "agent-quota-gateway shutting down")
+			serving = false
+		case <-hup:
+			next, err := h.begin(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "agent-quota-gateway: handoff failed, still serving: %v\n", err)
+				// A SIGHUP that arrived meanwhile belonged to this attempt.
+				select {
+				case <-hup:
+				default:
+				}
+				continue
+			}
+			if err := next.commit(); err != nil {
+				// systemd already follows the dead process; exiting is what
+				// makes it restart the service.
+				return fmt.Errorf("handoff: new process %d died before taking over: %w", next.pid(), err)
+			}
+			stopLoops()
+			if inherited != nil {
+				inherited.reportHandedOver()
+			}
+			fmt.Fprintf(os.Stderr, "agent-quota-gateway: handed over to process %d; finishing open requests\n", next.pid())
+			return drainAfterHandoff(ctx, srv, next)
+		}
 	}
 
 	// Give in-flight requests a short grace period before the process
 	// exits. Streaming Messages responses can run for many seconds, so
 	// 30s is the smallest reasonable window that does not interrupt
 	// them. Future versions may make this configurable.
-	if err := gracefulShutdown(srv, 30*time.Second, cancelWriters, &writersWG); err != nil {
+	if err := gracefulShutdown(srv, mustDuration(shutdownGrace), writers.cancel, &writers.wg); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil

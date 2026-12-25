@@ -208,6 +208,13 @@ live toggle is `aqg.json`'s `debug.log_requests` via `POST /_gateway/debug`
   bootstrap the file; env is never read again. `Registry` is
   immutable-after-build; the hot read path
   stays lock-free.
+- **One process writes `aqg.json` and the state file, also across a SIGHUP
+  handoff (issue #431, `cmd/agent-quota-gateway/handoff.go`).** The old process
+  stops both writers before it starts the new one, and restarts them only if the
+  handoff fails. Until the old one commits, the new one neither accepts a
+  connection nor writes: it loads the config without the first-deploy bootstrap
+  or the legacy migration. A new startup step that writes either file belongs
+  after `takeOver` in `run`.
 - **Trust boundary = loopback** (or the deployment's network ACL/firewall
   in shared mode, e.g. a Tailscale ACL or OpenVPN overlay). No auth on
   `/_gateway/*`, but browser cross-origin writes get 403 (issue #405); the

@@ -77,7 +77,9 @@ func (f *Flusher) MarkDirty() {
 // already acked the change and nothing else is guaranteed to mark dirty again,
 // so dropping it would lose the change on restart even after the disk recovers
 // (issue #423). Shutdown makes one attempt whatever its result: exit must not
-// wait on a disk that may never come back.
+// wait on a disk that may never come back. If that attempt fails, the change is
+// marked dirty again: an abandoned handoff (issue #431) calls Run a second time
+// and must still save it.
 func (f *Flusher) Run(ctx interface{ Done() <-chan struct{} }) {
 	if !f.enabled {
 		return
@@ -104,7 +106,9 @@ func (f *Flusher) Run(ctx interface{ Done() <-chan struct{} }) {
 			default:
 			}
 			if pending {
-				_ = f.flush() // the owner has already logged any failure
+				if err := f.flush(); err != nil { // already logged by the owner
+					f.MarkDirty()
+				}
 			}
 			return
 		case <-f.dirty:
