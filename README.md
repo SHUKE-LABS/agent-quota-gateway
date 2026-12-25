@@ -1341,14 +1341,16 @@ and "Clear park" cannot move it (issue #350).
 The Anthropic and Codex queries are real model calls and count, minimally,
 against the member's quota — unified headers only arrive on real responses.
 The fresh snapshot is merged into the store (absent windows carry forward).
-If it no longer rejects, the member's recorded park is dropped too, including
-a propagated credential park in sibling pools, and the member rejoins rotation
-through ordinary selection; the sticky pointer is not moved. Volcengine Ark is
-the exception: its quota query is signed with the `VOLC_*` pair and proves nothing
-about the member's key, so a confirmed credential-rejection park stays and the
-answer is `healthy:false`; use "Clear park" once the key works. If upstream still
-rejects — a fresh `429` included — the new window and its reset are merged
-honestly and the member stays exhausted until that reset.
+If it no longer rejects, the member's recorded parks are dropped too, both
+quota and credential parks, in this pool and in every sibling pool sharing the
+nick, and the member rejoins rotation through ordinary selection; no sticky
+pointer is moved, and a member disabled in a sibling pool stays disabled.
+Volcengine Ark is the exception: its quota query is signed with the `VOLC_*`
+pair and proves nothing about the member's key, so a confirmed
+credential-rejection park stays in every pool and the answer is
+`healthy:false`; use "Clear park" once the key works. If upstream still rejects
+— a fresh `429` included — the new window and its reset are merged honestly and
+the member stays exhausted until that reset.
 
 ```bash
 curl -X POST 'http://127.0.0.1:8080/_gateway/pool/auto/member/a/reprobe'

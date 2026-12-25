@@ -45,7 +45,8 @@ type reprobeCall struct {
 
 // Reprobe is the operator's "Reset & re-probe" (issue #350): it queries
 // upstream once for one member, merges the fresh snapshot into the shared
-// store, and reconciles the member's live park in this pool against it.
+// store, and reconciles the member's recorded parks against it, in this pool
+// and in every other pool sharing the nick.
 //
 // It exists because a status-bearing rejected store window strands a member
 // whose upstream has since reset: sticky follows the pool's other members, so
@@ -59,9 +60,9 @@ type reprobeCall struct {
 // either; both hold their own probeInFlight reference, so neither can clear
 // the other's signal.
 //
-// A healthy result drops this pool's c.exhausted and c.credentialPark entries
-// for the nick and propagates the credential-park release to sibling pools
-// (issue #254), exactly like recoverParked's healthy branch. For a provider
+// A healthy result drops the nick's c.exhausted and c.credentialPark entries
+// here and in every sibling pool. Unlike recoverParked, it reaches a sibling's
+// own quota park too (issue #433); see releaseHealthyQuotaElsewhere. For a provider
 // whose quota query does not use the member credential (Ark), a 401/403 park
 // stays and the result is not healthy (issue #406). A still-rejecting
 // result changes no park: the merged store window, carrying the upstream's
@@ -99,6 +100,7 @@ func (p *Pools) Reprobe(ctx context.Context, poolName, nick string, query Reprob
 		return ReprobeResult{}, http.StatusBadGateway, fmt.Errorf("%w: %w", ErrReprobeQuery, err)
 	}
 	healthy, merged := c.reconcileReprobe(normalized, b, snap)
+	p.releaseHealthyQuotaElsewhere(c, b, snap)
 	return ReprobeResult{Pool: name, Nick: normalized, Healthy: healthy, Snapshot: merged}, http.StatusOK, nil
 }
 
@@ -170,36 +172,71 @@ func (p *Pools) beginProbeEverywhere(nick, key string) []*Controller {
 
 // reconcileReprobe marks this pool as having observed nick's snapshot (issue
 // #111) and, when the merged store snapshot no longer rejects, drops nick's
-// live park here and releases a propagated credential park in sibling pools
-// (issue #254). A credential-rejection park the query could not disprove stays
-// and makes the verdict false; see releaseHealthyQuotaLocked. It reports the
-// verdict and the snapshot it was judged on.
-// Without a store the fresh snapshot alone is judged.
+// recorded parks here. A credential-rejection park the query could not disprove
+// stays and makes the verdict false; see releaseHealthyQuotaLocked. It reports
+// the verdict and the snapshot it was judged on.
 func (c *Controller) reconcileReprobe(nick string, b backend.Backend, fresh quota.Snapshot) (bool, quota.Snapshot) {
 	c.MarkLocalSnapshot(nick)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	healthy, merged := c.reprobeVerdictLocked(b, fresh)
+	if !healthy {
+		fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s still rejected; member stays exhausted\n", c.name(), nick)
+		return false, merged
+	}
+	healthy, _ = c.releaseHealthyQuotaLocked(nick, !poller.QuotaVerifiesCredential(b.BaseURL))
+	if healthy {
+		fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s returned healthy; park (if any) cleared\n", c.name(), nick)
+	} else {
+		fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s returned healthy quota; credential-rejection park retained\n", c.name(), nick)
+	}
+	return healthy, merged
+}
+
+// reprobeVerdictLocked judges b on the store's current merged snapshot, or on
+// fresh alone without a store, and returns the snapshot it judged. Reading the
+// store under c.mu is what protects a 429 received since the answer: the
+// response observer merges its rejected window before the park is recorded, so
+// a park visible under this lock comes with a snapshot that rejects. A 429
+// without quota headers leaves no such trace and is released.
+// Caller holds c.mu.
+func (c *Controller) reprobeVerdictLocked(b backend.Backend, fresh quota.Snapshot) (bool, quota.Snapshot) {
 	merged := fresh
 	if c.store != nil {
 		merged = c.store.Get(b.QuotaKey())
 	}
+	return !snapRejects(merged, c.now(), poller.LongWindowBlocksExhaustion(b.BaseURL)), merged
+}
 
-	c.mu.Lock()
-	healthy := !snapRejects(merged, c.now(), poller.LongWindowBlocksExhaustion(b.BaseURL))
-	keepAuth := !poller.QuotaVerifiesCredential(b.BaseURL)
-	var hadCredPark bool
-	if healthy {
-		healthy, hadCredPark = c.releaseHealthyQuotaLocked(nick, keepAuth)
-		if healthy {
-			fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s returned healthy; park (if any) cleared\n", c.name(), nick)
-		} else {
-			fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s returned healthy quota; credential-rejection park retained\n", c.name(), nick)
+// releaseHealthyQuotaElsewhere drops the recorded parks of probed's nick in
+// every pool but origin whose own verdict on the merged snapshot is healthy
+// (issue #433). Without it a sibling's quota park, recorded by its own 429, is
+// only hidden while the shared snapshot is fresh (storeSnapshotFreshness) and
+// then holds the member out again until the old reset.
+//
+// It does not depend on origin's result: origin reports unhealthy when an
+// auth-rejection park survives (issue #406), yet a sibling's independent quota
+// park is disproved all the same. A still-rejecting snapshot fails each pool's
+// verdict, so nothing changes. Whether auth parks are spared follows the
+// upstream that was queried, since that is what the evidence is about.
+//
+// One Controller.mu at a time, with p.mu read-held across the loop, for the
+// reasons given on propagateCredentialParkClear.
+func (p *Pools) releaseHealthyQuotaElsewhere(origin *Controller, probed backend.Backend, fresh quota.Snapshot) {
+	keepAuth := !poller.QuotaVerifiesCredential(probed.BaseURL)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, c := range p.byPool {
+		if c == origin {
+			continue
 		}
-	} else {
-		fmt.Fprintf(c.logOut, "auto[%s]: reprobe for %s still rejected; member stays exhausted\n", c.name(), nick)
+		c.mu.Lock()
+		if b, ok := c.backendByNickLocked(probed.Nick); ok {
+			if healthy, _ := c.reprobeVerdictLocked(b, fresh); healthy {
+				c.releaseHealthyQuotaLocked(b.Nick, keepAuth)
+			}
+		}
+		c.mu.Unlock()
 	}
-	c.mu.Unlock()
-
-	if hadCredPark && c.propagateParkClear != nil {
-		c.propagateParkClear(nick, keepAuth)
-	}
-	return healthy, merged
 }
