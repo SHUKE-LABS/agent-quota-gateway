@@ -18,6 +18,14 @@ import (
 // Middleware returns an http.Handler that emits one log line per request
 // to stderr. Status, duration, method, path, and a request ID are
 // recorded; bodies and authorization headers are never logged.
+//
+// A request that ends in a panic is logged too, with one extra field,
+// aborted. Once response headers are sent, httputil.ReverseProxy reports a
+// failed body copy by panicking with http.ErrAbortHandler, so code placed
+// after next.ServeHTTP never runs for a broken stream (issue #424). The
+// deferred function deliberately does not recover: net/http needs the panic
+// to cut the client connection, otherwise a truncated stream would look
+// complete.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -26,19 +34,31 @@ func Middleware(next http.Handler) http.Handler {
 		// logger can see what the proxy actually emitted without
 		// depending on net/http internals.
 		rw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		aborted := true // cleared only when the handler returns normally
+		defer func() {
+			entry := map[string]any{
+				"ts":         time.Now().UTC().Format(time.RFC3339Nano),
+				"method":     r.Method,
+				"path":       r.URL.Path,
+				"status":     rw.status,
+				"duration":   time.Since(start).String(),
+				"request_id": requestID(r),
+			}
+			if aborted {
+				// net/http cancels the request context when the client
+				// disconnects or a write to it fails, so a live context
+				// means the upstream side broke.
+				entry["aborted"] = "upstream"
+				if r.Context().Err() != nil {
+					entry["aborted"] = "client"
+				}
+			}
+			// Marshal errors are impossible with the field set above, but
+			// the empty-error return keeps the call site clean.
+			_ = json.NewEncoder(os.Stderr).Encode(entry)
+		}()
 		next.ServeHTTP(rw, r)
-
-		entry := map[string]any{
-			"ts":         time.Now().UTC().Format(time.RFC3339Nano),
-			"method":     r.Method,
-			"path":       r.URL.Path,
-			"status":     rw.status,
-			"duration":   time.Since(start).String(),
-			"request_id": requestID(r),
-		}
-		// Marshal errors are impossible with the field set above, but
-		// the empty-error return keeps the call site clean.
-		_ = json.NewEncoder(os.Stderr).Encode(entry)
+		aborted = false
 	})
 }
 

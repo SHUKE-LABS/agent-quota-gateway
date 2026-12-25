@@ -23,6 +23,11 @@ import (
 // upstream-health signal. We install a reached-pool marker into the context
 // and record only if backend.Middleware flipped it — i.e. the request
 // resolved to a valid pool (including an exhausted one, which is real signal).
+//
+// A stream that breaks partway arrives here as a panic (see logging.Middleware,
+// issue #424) and is recorded as well, duration included. It is an error unless
+// the client is the one that left: users cancel turns routinely, and that says
+// nothing about upstream health.
 func Middleware(store *Store, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/_gateway/") {
@@ -32,13 +37,24 @@ func Middleware(store *Store, next http.Handler) http.Handler {
 		start := time.Now()
 		rw := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		var reachedPool bool
+		aborted := true // cleared only when the handler returns normally
+		// No recover: net/http needs the panic to cut the client connection.
+		defer func() {
+			if !reachedPool {
+				// No valid pool named (unknown-selector 403: favicon, browser
+				// probe, misconfigured client). Dropped from the series.
+				return
+			}
+			failed := !ok2xx(rw.status)
+			if aborted {
+				// The status went out before the stream broke, so it says
+				// nothing about the outcome; who broke it does.
+				failed = r.Context().Err() == nil
+			}
+			store.record(r.URL.Path, failed, time.Since(start), time.Now())
+		}()
 		next.ServeHTTP(rw, r.WithContext(backend.WithReachedPoolMarker(r.Context(), &reachedPool)))
-		if !reachedPool {
-			// No valid pool named (unknown-selector 403: favicon, browser
-			// probe, misconfigured client). Dropped from the series.
-			return
-		}
-		store.Record(r.URL.Path, rw.status, time.Since(start), time.Now())
+		aborted = false
 	})
 }
 
