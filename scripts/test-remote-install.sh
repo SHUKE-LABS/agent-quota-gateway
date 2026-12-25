@@ -65,6 +65,7 @@ new_root fresh-no-tailscale
 check 'fresh install succeeds' run_installer
 check 'fresh install enables the unit' has "${calls}" "${ENABLED}"
 check 'fresh install neither starts nor restarts' lacks "${calls}" "${STARTED}"
+check 'fresh install does not query status' lacks "${calls}" '(^| )status( |$)'
 check 'fresh install prints the edit step' has "${out}" 'nano /etc/agent-quota-gateway/aqg\.env'
 check 'fresh install prints the start step' has "${out}" 'systemctl start agent-quota-gateway'
 check 'fresh install never says restart' lacks "${out}" 'systemctl restart'
@@ -88,6 +89,7 @@ cp "${env_file}" "${root}/before"
 check 'upgrade succeeds' run_installer FAKE_TS_IP=100.101.102.103
 check 'upgrade enables the unit' has "${calls}" "${ENABLED}"
 check 'upgrade restarts' has "${calls}" "${RESTARTED}"
+check 'upgrade shows status' has "${calls}" '(^| )status agent-quota-gateway'
 check 'upgrade leaves the env file byte-identical' cmp -s "${root}/before" "${env_file}"
 check 'upgrade prints the recovery command' has "${out}" 'rm /var/lib/agent-quota-gateway/aqg\.json'
 check 'recovery warns that UI/API changes are lost' has "${out}" 'discards every change made through the UI/API'

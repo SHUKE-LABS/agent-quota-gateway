@@ -249,8 +249,8 @@ func TestResolveConfigAndWarn_namesIgnoredPoolEnv(t *testing.T) {
 		t.Fatalf("first start: %v", err)
 	}
 
-	t.Setenv("AQG_POOL_AUTO_BACKEND_B", "sk-ant-oat-secret-b")
-	t.Setenv("AQG_POOL_AUTO_BACKEND_A", "sk-ant-oat-secret-a")
+	t.Setenv("AQG_POOL_AUTO_BACKEND_B", "test-credential-b")
+	t.Setenv("AQG_POOL_AUTO_BACKEND_A", "test-credential-a")
 	var buf bytes.Buffer
 	_, reg, _, err := resolveConfigAndWarn("", &buf)
 	if err != nil {
@@ -270,7 +270,7 @@ func TestResolveConfigAndWarn_namesIgnoredPoolEnv(t *testing.T) {
 			t.Errorf("warning = %q, want it to contain %q", got, want)
 		}
 	}
-	if strings.Contains(got, "secret") {
+	if strings.Contains(got, "test-credential") {
 		t.Errorf("warning = %q, must not contain a credential", got)
 	}
 }
@@ -282,7 +282,7 @@ func TestResolveConfigAndWarn_populatedFileIgnoresPoolEnvQuietly(t *testing.T) {
 	scrubPoolEnv(t)
 	unsetenv(t, "AQG_STATE_FILE")
 	t.Setenv("AQG_CONFIG", filepath.Join(t.TempDir(), "aqg.json"))
-	t.Setenv("AQG_POOL_AUTO_BACKEND_A", "sk-ant-oat-secret-a")
+	t.Setenv("AQG_POOL_AUTO_BACKEND_A", "test-credential-a")
 	if _, _, _, err := resolveConfigAndWarn("", io.Discard); err != nil {
 		t.Fatalf("first start: %v", err)
 	}
