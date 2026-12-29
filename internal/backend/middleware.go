@@ -44,7 +44,7 @@ type WorkerPoolRouter interface {
 //
 // family reads the request body on its first call and returns "" when the
 // family is unknown. The router calls it only when the answer can matter: never
-// for an unknown pool, so a rejected selector's body stays unread.
+// for an unknown pool, so a rejected selector's body is discarded unseen.
 type ModelPoolRouter interface {
 	RouteModel(pool, worker string, family func() string) (b Backend, retryAfter time.Duration, ok, exhausted bool)
 }
@@ -69,23 +69,23 @@ func WorkerNamespaceMiddleware(next http.Handler) http.Handler {
 
 		escapedPath := r.URL.EscapedPath()
 		if !strings.HasPrefix(escapedPath, workerNamespacePrefix) {
-			writeInvalidWorkerNamespace(w)
+			writeInvalidWorkerNamespace(w, r)
 			return
 		}
 		rawWorker, rawSuffix, found := strings.Cut(escapedPath[len(workerNamespacePrefix):], "/")
 		if !found {
-			writeInvalidWorkerNamespace(w)
+			writeInvalidWorkerNamespace(w, r)
 			return
 		}
 		worker, err := url.PathUnescape(rawWorker)
 		if err != nil || !IsValidWorkerNickname(worker) {
-			writeInvalidWorkerNamespace(w)
+			writeInvalidWorkerNamespace(w, r)
 			return
 		}
 		rawAPIPath := "/" + rawSuffix
 		apiPath, err := url.PathUnescape(rawAPIPath)
 		if err != nil {
-			writeInvalidWorkerNamespace(w)
+			writeInvalidWorkerNamespace(w, r)
 			return
 		}
 		// EscapedPath uses RawPath only when it is a valid encoding of Path.
@@ -93,7 +93,7 @@ func WorkerNamespaceMiddleware(next http.Handler) http.Handler {
 		// path rewrite.
 		decodedPath, err := url.PathUnescape(escapedPath)
 		if err != nil || decodedPath != path {
-			writeInvalidWorkerNamespace(w)
+			writeInvalidWorkerNamespace(w, r)
 			return
 		}
 
@@ -141,7 +141,8 @@ func IsValidWorkerNickname(worker string) bool {
 	return true
 }
 
-func writeInvalidWorkerNamespace(w http.ResponseWriter) {
+func writeInvalidWorkerNamespace(w http.ResponseWriter, r *http.Request) {
+	drainBody(w, r, maxInspectedBody, drainTimeout)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusBadRequest)
 	_, _ = w.Write([]byte(`{"error":"invalid worker namespace"}`))
@@ -202,7 +203,7 @@ func Middleware(router PoolRouter, next http.Handler) http.Handler {
 			}
 		}
 		if !ok {
-			writeForbidden(w)
+			writeForbidden(w, r)
 			return
 		}
 		// Request named a valid pool: flip the reached-pool marker so the
@@ -219,7 +220,7 @@ func Middleware(router PoolRouter, next http.Handler) http.Handler {
 			// rate-limit error that ends the turn, whereas a 503 is a
 			// transient signal it retries — so the agent auto-resumes once
 			// the advertised window elapses (issue #203).
-			writeRateLimited(w, retryAfter)
+			writeRateLimited(w, r, retryAfter)
 			return
 		}
 		ctx := WithBackend(r.Context(), b)
@@ -246,7 +247,8 @@ func bearerToken(authHeader string) string {
 // purpose: it names neither the rejected selector nor the set of valid
 // pools, so nothing about the gateway's configuration leaks to a client
 // that guessed wrong.
-func writeForbidden(w http.ResponseWriter) {
+func writeForbidden(w http.ResponseWriter, r *http.Request) {
+	drainBody(w, r, maxInspectedBody, drainTimeout)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusForbidden)
 	_, _ = w.Write([]byte(`{"error":"unknown backend selector"}`))
@@ -259,7 +261,8 @@ func writeForbidden(w http.ResponseWriter) {
 // Retry-After carries the precise wait until the soonest member resets
 // (ceiled to whole seconds, floored at 1 so a client never busy-loops on
 // a zero/negative hint). The body is generic and leaks no nick.
-func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration) {
+func writeRateLimited(w http.ResponseWriter, r *http.Request, retryAfter time.Duration) {
+	drainBody(w, r, maxInspectedBody, drainTimeout)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(retryAfter)))
 	w.WriteHeader(http.StatusServiceUnavailable)

@@ -22,8 +22,8 @@ func isMessagesRequest(r *http.Request) bool {
 }
 
 // requestModelFamily returns the family of the top-level "model" in r's JSON
-// body, or "" when it cannot tell. It is the only place a request body is read
-// (issue #435), and it reads nothing but that field.
+// body, or "" when it cannot tell. It is the only place a request body is
+// inspected (issue #435), and it looks at nothing but that field.
 //
 // The body goes upstream byte for byte: r.Body is replaced with a reader that
 // replays what was read here, and ContentLength is untouched. The whole body
