@@ -623,6 +623,11 @@ You should see streaming SSE events back. The `-N` flag is required so
 returns `403 {"error":"unknown backend selector"}` without any upstream
 round-trip.
 
+When the gateway answers a request itself (this `403`, the pool-dry `503`, or
+the `400` for an invalid worker namespace), it first reads and discards the
+request body, so a client that is still uploading gets the status instead of a
+broken pipe. It stops after 128 MiB or 20 seconds and answers anyway.
+
 An OpenAI-compatible client uses its separate pool selector (for example,
 `responses`) and may call either `/responses` or `/v1/responses`; the gateway
 forwards the opaque JSON or SSE exchange to that pool's configured upstream.
